@@ -187,6 +187,7 @@ async fn search_time_bounds_cut_on_internaldate_over_the_wire() {
         body: BodyTextFilter::EMPTY,
         internal_since_unix: Some(now - 3600),
         internal_before_unix: None,
+        date_header: false,
     };
     let (rows, matched) = client
         .search_emails("INBOX", "ALL", 50, 0, &recent)
@@ -207,6 +208,7 @@ async fn search_time_bounds_cut_on_internaldate_over_the_wire() {
         body: BodyTextFilter::EMPTY,
         internal_since_unix: None,
         internal_before_unix: Some(now - 3600),
+        date_header: false,
     };
     let (rows, matched) = client
         .search_emails("INBOX", "ALL", 50, 0, &ancient)
@@ -321,6 +323,7 @@ async fn search_emails_applies_the_body_filter_to_full_bodies() {
         },
         internal_since_unix: None,
         internal_before_unix: None,
+        date_header: false,
     };
     let (rows, matched) = client
         .search_emails("INBOX", "ALL", 50, 0, &filter)
@@ -348,6 +351,7 @@ async fn search_emails_applies_the_body_filter_to_full_bodies() {
         },
         internal_since_unix: None,
         internal_before_unix: None,
+        date_header: false,
     };
     let (rows, matched) = client
         .search_emails("INBOX", "ALL", 50, 0, &none)
@@ -1184,5 +1188,147 @@ async fn folder_names_resolve_as_people_say_them() {
         .await
         .expect("listing the encoded folder failed");
     assert!(rows.is_empty() && total == 0, "{rows:?}");
+    client.disconnect().await;
+}
+
+/// The blind copies of a draft are readable, by the headers alone (what a
+/// revision reads of the draft it replaces), in full and counted in a row,
+/// and the draft is found by its Message-ID: the handle that stays when a
+/// mail program saves the draft anew under another UID.
+#[tokio::test]
+#[ignore = "requires GreenMail via ./test-server.sh"]
+async fn drafts_carry_their_blind_copies_and_are_found_by_message_id() {
+    let _serial = serial().await;
+    let mut client = connected().await;
+    let drafts = client
+        .detect_drafts_folder()
+        .await
+        .expect("drafts detection failed")
+        .expect("no Drafts folder on the test server");
+    let uid = client
+        .save_draft(
+            b"From: test@localhost\r\nTo: kunde@example.com\r\n\
+              Bcc: Marco <marco@example.com>, jannis@example.com\r\n\
+              Message-ID: <bcc-probe@uidtest>\r\nSubject: BCC probe\r\n\r\nbody\r\n",
+        )
+        .await
+        .expect("saving the draft failed")
+        .expect("save_draft reported no UID");
+
+    let headers = client
+        .get_headers(&drafts, uid)
+        .await
+        .expect("reading the headers failed")
+        .expect("the draft's headers");
+    let bcc: Vec<&str> = headers.bcc.iter().map(|a| a.address.as_str()).collect();
+    assert_eq!(bcc, ["marco@example.com", "jannis@example.com"]);
+    assert_eq!(headers.subject, "BCC probe");
+    assert!(
+        client
+            .get_headers(&drafts, uid + 1000)
+            .await
+            .expect("reading an unknown UID is no error")
+            .is_none()
+    );
+    let full = client
+        .get_email(&drafts, uid)
+        .await
+        .expect("fetching the draft failed")
+        .expect("the draft");
+    assert_eq!(full.bcc.len(), 2);
+
+    let criterion =
+        imap_mcp_rs::imap_client::message_id_criterion("<bcc-probe@uidtest>").expect("a criterion");
+    let (rows, matched) = client
+        .search_emails(&drafts, &criterion, 10, 0, &PostFetchFilter::EMPTY)
+        .await
+        .expect("searching by Message-ID failed");
+    assert_eq!(matched, 1, "{rows:?}");
+    assert_eq!(rows[0].uid, uid);
+    assert_eq!(rows[0].bcc_count, 2);
+    assert_eq!(rows[0].message_id.as_deref(), Some("<bcc-probe@uidtest>"));
+
+    let _ = client.delete_draft(&[uid]).await;
+    client.disconnect().await;
+}
+
+/// In a sent folder the bounds cut at when an email was sent, its Date
+/// header, and the server narrows by SENTSINCE and SENTBEFORE: Exchange
+/// keeps the arrival time of the draft an email was sent from, two hours
+/// and more before it went out. Stored now and dated two hours ahead, the
+/// probe is that case: only the cut on the header finds it after the next
+/// hour, and only the cut on the arrival before it.
+#[tokio::test]
+#[ignore = "requires GreenMail via ./test-server.sh"]
+async fn a_date_header_bound_cuts_at_when_an_email_was_sent() {
+    let _serial = serial().await;
+    let mut client = connected().await;
+    let drafts = client
+        .detect_drafts_folder()
+        .await
+        .expect("drafts detection failed")
+        .expect("no Drafts folder on the test server");
+    let now = jiff::Timestamp::now();
+    let sent = now + jiff::SignedDuration::from_hours(2);
+    let header_date = sent
+        .to_zoned_datetime(jiff::tz::TimeZone::UTC)
+        .strftime("%a, %d %b %Y %H:%M:%S +0000")
+        .to_string();
+    let uid = client
+        .save_draft(
+            format!(
+                "From: test@localhost\r\nTo: kunde@example.com\r\nDate: {header_date}\r\n\
+                 Message-ID: <sent-probe@uidtest>\r\nSubject: Sent probe\r\n\r\nbody\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .expect("saving the probe failed")
+        .expect("save_draft reported no UID");
+    let probe = "HEADER Message-ID \"sent-probe@uidtest\"";
+    let day_before = (sent - jiff::SignedDuration::from_hours(24))
+        .to_zoned_datetime(jiff::tz::TimeZone::UTC)
+        .strftime("%d-%b-%Y")
+        .to_string();
+    let by_header = format!("SENTSINCE {day_before} {probe}");
+    let in_an_hour = (now + jiff::SignedDuration::from_hours(1)).as_second();
+
+    let since = PostFetchFilter {
+        internal_since_unix: Some(in_an_hour),
+        ..PostFetchFilter::default()
+    };
+    let (rows, matched) = client
+        .search_emails(&drafts, probe, 10, 0, &since)
+        .await
+        .expect("search failed");
+    assert!(rows.is_empty() && matched == 0, "stored now: {rows:?}");
+    let (rows, matched) = client
+        .search_emails(&drafts, &by_header, 10, 0, &since.by_date_header())
+        .await
+        .expect("search with SENTSINCE failed");
+    assert_eq!(matched, 1, "sent in two hours: {rows:?}");
+    assert_eq!(rows[0].uid, uid);
+    // `date` is what the cut ran on: no arrival time to explain it.
+    assert!(rows[0].internal_date.is_none(), "{rows:?}");
+
+    let before = PostFetchFilter {
+        internal_before_unix: Some(in_an_hour),
+        ..PostFetchFilter::default()
+    };
+    let (rows, _) = client
+        .search_emails(&drafts, probe, 10, 0, &before)
+        .await
+        .expect("search failed");
+    assert_eq!(rows.len(), 1, "stored now: {rows:?}");
+    let (rows, matched) = client
+        .search_emails(&drafts, &by_header, 10, 0, &before.by_date_header())
+        .await
+        .expect("search failed");
+    assert!(
+        rows.is_empty() && matched == 0,
+        "sent in two hours: {rows:?}"
+    );
+
+    let _ = client.delete_draft(&[uid]).await;
     client.disconnect().await;
 }

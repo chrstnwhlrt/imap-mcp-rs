@@ -38,6 +38,7 @@ from email import message_from_bytes
 from email import policy as email_policy
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
+from email.utils import format_datetime
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -196,6 +197,14 @@ ok(
     all(t.get("annotations") for t in tools) and destructive == ["delete_draft", "delete_email"],
     str(destructive),
 )
+schemas = {t["name"]: t["inputSchema"].get("properties", {}) for t in tools}
+ok(
+    "tools/list: bcc on draft_reply and draft_forward, message_id on search_emails",
+    "bcc" in schemas["draft_reply"]
+    and "bcc" in schemas["draft_forward"]
+    and "message_id" in schemas["search_emails"],
+    str({n: list(schemas[n]) for n in ("draft_reply", "draft_forward", "search_emails")}),
+)
 
 # --- 1 list_accounts ---
 acc = call("list_accounts")
@@ -329,6 +338,45 @@ ok(
     s2.get("matched") == s2.get("returned"),
     f"m={s2.get('matched')} r={s2.get('returned')}",
 )
+# In the sent folder since and before mean when an email was sent, its Date
+# header: Exchange keeps the arrival time of the draft an email was sent
+# from, so one sent ten minutes ago from a draft of three hours ago came at
+# that earlier time.
+_other = imaplib.IMAP4_SSL("127.0.0.1", 3993, ssl_context=_ctx)
+_other.login("test", "password")
+_sent_at = datetime.now().astimezone() - timedelta(minutes=10)
+_other.append(
+    "Sent",
+    "(\\Seen)",
+    imaplib.Time2Internaldate((datetime.now() - timedelta(hours=3)).timestamp()),
+    (
+        "From: test@localhost\r\nTo: kunde@example.com\r\n"
+        f"Date: {format_datetime(_sent_at)}\r\n"
+        "Message-ID: <e2e-sent@example.com>\r\nSubject: E2E sent probe\r\n\r\nsent\r\n"
+    ).encode(),
+)
+hour_ago = (datetime.now() - timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M")
+in_sent = call("search_emails", {"folder": "Sent", "since": hour_ago})
+ok(
+    "search in Sent: since cuts at when an email was sent, without internal_date",
+    [e["subject"] for e in in_sent.get("emails", [])] == ["E2E sent probe"]
+    and "internal_date" not in in_sent["emails"][0],
+    str(in_sent)[:300],
+)
+before_in_sent = call("search_emails", {"folder": "Sent", "before": hour_ago})
+ok("search in Sent: before as well", before_in_sent.get("returned") == 0, str(before_in_sent)[:300])
+everywhere = call("search_emails", {"since": hour_ago, "subject": "sent probe"})
+ok(
+    "search in every folder: the sent folder by when it was sent",
+    [e["subject"] for e in everywhere.get("emails", [])] == ["E2E sent probe"],
+    str(everywhere)[:300],
+)
+_other.select("Sent")
+_typ, _found = _other.uid("SEARCH", None, "HEADER", "Message-ID", "e2e-sent@example.com")
+for _uid in _found[0].split():
+    _other.uid("STORE", _uid, "+FLAGS", "(\\Deleted)")
+_other.expunge()
+_other.logout()
 
 # --- 7 draft_email (with attachment) ---
 d1 = call(
@@ -450,6 +498,86 @@ reply_mail = call("get_email", {"folder": drafts_folder, "uid": reply_pic.get("u
 reply_names = [a.get("filename") for a in (reply_mail.get("email") or {}).get("attachments") or []]
 ok("draft_reply: the image its quote shows comes along", reply_names == ["shot.png"], str(reply_names))
 
+# A reply and a forward take blind copies, as a new email does: the draft
+# carries them, get_email shows them, and a revision that leaves them out
+# keeps them. A bcc that leaves addresses out says which.
+r_bcc = call(
+    "draft_reply",
+    {"folder": "INBOX", "uid": uid0, "body": "Danke!",
+     "bcc": ["marco@example.com", "Jannis <jannis@example.com>"]},
+)
+ok(
+    "draft_reply: bcc in the response",
+    r_bcc.get("bcc") == ["marco@example.com", "jannis@example.com"],
+    str(r_bcc)[:300],
+)
+ok(
+    "draft_reply: message_id in the response, after the uid",
+    list(r_bcc)[2:5] == ["account", "uid", "message_id"]
+    and r_bcc.get("message_id", "").startswith("<"),
+    str(list(r_bcc)),
+)
+r_bcc_mail = (call("get_email", {"folder": drafts_folder, "uid": r_bcc.get("uid", 0)}).get("email") or {})
+ok(
+    "get_email: the draft's bcc",
+    [a["address"] for a in r_bcc_mail.get("bcc", [])] == ["marco@example.com", "jannis@example.com"],
+    str(r_bcc_mail.get("bcc")),
+)
+r_bcc2 = call(
+    "draft_reply",
+    {"folder": "INBOX", "uid": uid0, "body": "Danke, korrigiert!", "replaces_uid": r_bcc["uid"]},
+)
+ok(
+    "draft_reply revision: the bcc it leaves out is kept",
+    r_bcc2.get("bcc") == ["marco@example.com", "jannis@example.com"]
+    and r_bcc2.get("replaced_uid") == r_bcc["uid"]
+    and "bcc_warning" not in r_bcc2,
+    str(r_bcc2)[:300],
+)
+r_bcc3 = call(
+    "draft_reply",
+    {"folder": "INBOX", "uid": uid0, "body": "Danke, nochmal!", "bcc": ["simon@example.com"],
+     "replaces_uid": r_bcc2["uid"]},
+)
+ok(
+    "draft_reply revision: a bcc that leaves addresses out names them",
+    r_bcc3.get("bcc") == ["simon@example.com"]
+    and r_bcc3.get("bcc_warning", "").endswith("marco@example.com, jannis@example.com"),
+    str(r_bcc3)[:400],
+)
+f_bcc = call(
+    "draft_forward",
+    {"folder": "INBOX", "uid": uid0, "to": ["carol@example.com"], "bcc": ["marco@example.com"]},
+)
+ok("draft_forward: bcc", f_bcc.get("bcc") == ["marco@example.com"], str(f_bcc)[:300])
+# A replaces_uid that names no draft (a mail program saved it anew under
+# another uid) is the error, before anything is saved.
+drafts_before = call("list_drafts", {"limit": 1}).get("total")
+stale = call(
+    "draft_email",
+    {"to": ["bob@example.com"], "subject": "E2E stale", "body": "x", "replaces_uid": 999999},
+)
+ok(
+    "draft_email with a replaces_uid that names no draft: refused, nothing saved",
+    "no draft with uid 999999" in (stale.get("error") or "")
+    and stale.get("retryable") is False
+    and call("list_drafts", {"limit": 1}).get("total") == drafts_before,
+    str(stale),
+)
+by_id = call("search_emails", {"message_id": r_bcc3["message_id"]})
+ok(
+    "search_emails: message_id finds the draft",
+    [e["uid"] for e in by_id.get("emails", [])] == [r_bcc3["uid"]],
+    str(by_id)[:300],
+)
+compact_drafts = call("list_drafts", {"compact": True})
+c_row = next((d for d in compact_drafts.get("drafts", []) if d.get("uid") == r_bcc3["uid"]), {})
+ok(
+    "list_drafts compact: message_id after the uid, bcc_count",
+    list(c_row)[:3] == ["folder", "uid", "message_id"] and c_row.get("bcc_count") == 1,
+    str(c_row),
+)
+
 # --- 12 list_drafts ---
 ld = call("list_drafts")
 ok(
@@ -461,7 +589,7 @@ ok(
 # --- 13 delete_draft (real + stale) ---
 written = [
     d1["uid"], r1["uid"], f1["uid"], f_att["uid"], pic["uid"], reply_pic["uid"], named["uid"],
-    cc_kept["uid"],
+    cc_kept["uid"], r_bcc3["uid"], f_bcc["uid"],
 ]
 del1 = call("delete_draft", {"uids": written})
 ok(
@@ -531,6 +659,18 @@ ok(
     err.get("error") and err.get("retryable") is False,
     str(err),
 )
+
+# --- error path: a parameter the tool does not have is refused ---
+unknown = call("list_emails", {"folder": "INBOX", "since": "2026-12-01"})
+ok(
+    "list_emails with since: refused, naming its parameters and search_emails",
+    (unknown.get("error") or "").startswith("list_emails has no parameter since.")
+    and "since is a parameter of search_emails" in unknown.get("error", "")
+    and unknown.get("retryable") is False,
+    str(unknown),
+)
+nulled = call("list_emails", {"folder": "INBOX", "since": None, "limit": 1})
+ok("an unknown parameter that is null asks for nothing", "error" not in nulled, str(nulled)[:200])
 
 # --- error path: a missing folder reads as the server's text ---
 nf = call("list_emails", {"folder": "NoSuchFolder"})

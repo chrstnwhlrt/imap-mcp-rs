@@ -334,7 +334,8 @@ const ROW_PREFIX_BYTES: usize = 128 * 1024;
 /// BODYSTRUCTURE, which says what a cut-off message holds beyond them.
 /// INTERNALDATE feeds the sub-day `since`/`before` cut: IMAP's own
 /// SINCE/BEFORE are day-granular, so the exact bound is applied client-side
-/// against the arrival timestamp (not the sender-controlled Date header).
+/// against the arrival timestamp (not the sender-controlled Date header; in
+/// a sent folder that header, see [`PostFetchFilter::by_date_header`]).
 const ROW_FETCH_ITEMS: &str =
     "(UID FLAGS INTERNALDATE RFC822.SIZE BODYSTRUCTURE BODY.PEEK[]<0.131072>)";
 
@@ -348,6 +349,8 @@ const SUMMARY_FETCH_ITEMS: &str = "(BODY.PEEK[] FLAGS UID INTERNALDATE)";
 /// One message in full: INTERNALDATE stands in for a missing Date header
 /// (see [`dated`]).
 const MESSAGE_FETCH_ITEMS: &str = "(BODY.PEEK[] FLAGS INTERNALDATE)";
+/// The headers of one message (see [`ImapClient::get_headers`]).
+const HEADER_FETCH_ITEMS: &str = "(UID FLAGS BODY.PEEK[HEADER])";
 
 /// A parsed message whose `date` falls back to its arrival time
 /// (INTERNALDATE) when it has no usable Date header. Without one a message
@@ -376,7 +379,7 @@ fn dated(mut email: EmailFull, fetch: &Fetch) -> EmailFull {
 /// owns the `.to_lowercase()` so the per-mail work folds only the message.
 /// `all` terms are AND-combined; each `any` group must have at least one
 /// member present (groups themselves AND-combine).
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct BodyTextFilter {
     pub all: Vec<String>,
     pub any: Vec<Vec<String>>,
@@ -416,6 +419,7 @@ impl BodyTextFilter {
             .iter()
             .chain(email.to.iter())
             .chain(email.cc.iter())
+            .chain(email.bcc.iter())
         {
             if let Some(name) = &addr.name {
                 hay.push_str(&name.to_lowercase());
@@ -433,14 +437,20 @@ impl BodyTextFilter {
 /// full-text criteria the server could not take, and the sub-day part of
 /// `since`/`before` (IMAP's own operators are day-granular; the widened
 /// server window is cut exactly here, against INTERNALDATE — the arrival
-/// time, deliberately not the sender-controlled `Date` header).
-#[derive(Debug, Default)]
+/// time, deliberately not the sender-controlled `Date` header), or in a
+/// sent folder against that header (see [`Self::by_date_header`]).
+#[derive(Debug, Default, Clone)]
 pub struct PostFetchFilter {
     pub body: BodyTextFilter,
-    /// Keep messages whose INTERNALDATE is at or after this Unix second.
+    /// Keep messages whose INTERNALDATE (with [`Self::date_header`]: whose
+    /// Date header) is at or after this Unix second.
     pub internal_since_unix: Option<i64>,
-    /// Keep messages whose INTERNALDATE is strictly before this Unix second.
+    /// Keep messages whose INTERNALDATE (with [`Self::date_header`]: whose
+    /// Date header) is strictly before this Unix second.
     pub internal_before_unix: Option<i64>,
+    /// The bounds cut against the `Date` header, where the message has a
+    /// usable one, instead of INTERNALDATE (see [`Self::by_date_header`]).
+    pub date_header: bool,
 }
 
 impl PostFetchFilter {
@@ -449,7 +459,35 @@ impl PostFetchFilter {
         body: BodyTextFilter::EMPTY,
         internal_since_unix: None,
         internal_before_unix: None,
+        date_header: false,
     };
+
+    /// The filter for a sent folder: its bounds cut at the time an email
+    /// was sent, its `Date` header, which is also what its row shows as
+    /// `date`. The arrival time says something else there: Exchange keeps
+    /// the INTERNALDATE of the draft an email was sent from, so two emails
+    /// sent at 17:20 carried 15:38, when their drafts were written, and a
+    /// search from 16:30 on found neither. The user's own mail program
+    /// writes the header, not a stranger.
+    #[must_use]
+    pub fn by_date_header(&self) -> Self {
+        Self {
+            date_header: true,
+            ..self.clone()
+        }
+    }
+
+    /// The instant a bound cuts `fetch` at: its arrival, or with
+    /// [`Self::date_header`] the `Date` of the header fields the fetch
+    /// carries, its arrival where it has none (as the row's `date`).
+    fn instant_of(&self, fetch: &Fetch) -> Option<i64> {
+        let arrival = fetch.internal_date().map(|d| d.timestamp());
+        if self.date_header {
+            fetch.header().and_then(email::header_date_unix).or(arrival)
+        } else {
+            arrival
+        }
+    }
 
     pub const fn is_empty(&self) -> bool {
         self.body.is_empty()
@@ -548,8 +586,11 @@ fn summarize_fetches(
         // INTERNALDATE (parallel flag update) rides through that cut on
         // the KEEP policy — this second check catches it once the full
         // fetch reports the real timestamp. It is also the only cut for
-        // callers that skip the prefetch.
-        if !post_filter.time_matches(fetch.internal_date().map(|d| d.timestamp())) {
+        // callers that skip the prefetch. A cut on the Date header waits
+        // for the parse below.
+        if !post_filter.date_header
+            && !post_filter.time_matches(fetch.internal_date().map(|d| d.timestamp()))
+        {
             continue;
         }
         let flags = parse_flags(fetch);
@@ -577,6 +618,13 @@ fn summarize_fetches(
             (email::parse_email_no_html(uid, folder, body, flags), false)
         };
         let full = dated(parsed, fetch);
+        // In a sent folder the bounds cut at the row's own `date`: the Date
+        // header, or the arrival where there is none.
+        if post_filter.date_header
+            && !post_filter.time_matches(full.date.as_deref().and_then(email::utc_iso_unix))
+        {
+            continue;
+        }
         // Full-text criteria run here, on the complete message, while it
         // still exists — `summarize` drops the body for the snippet right
         // after.
@@ -590,8 +638,9 @@ fn summarize_fetches(
         // Echo the arrival time exactly when a sub-day bound cut on it:
         // `date` is the sender's header and may legitimately sit outside
         // the requested window — without this field that looks like a
-        // filter bug and is unverifiable from the result.
-        if post_filter.has_time_bounds() {
+        // filter bug and is unverifiable from the result. A cut on the
+        // Date header needs no echo: `date` is what it cut at.
+        if post_filter.has_time_bounds() && !post_filter.date_header {
             summary.internal_date = fetch
                 .internal_date()
                 .and_then(|d| email::unix_to_utc_iso(d.timestamp()));
@@ -1641,6 +1690,36 @@ impl ImapClient {
         Ok(Some((email, body.to_vec())))
     }
 
+    /// The headers of message `uid` of `folder`, parsed, without its text
+    /// and attachments; `None` when the folder has no such message. What a
+    /// draft revision reads of the draft it replaces: the whole of a
+    /// forwarded draft could be megabytes of attachments read for nothing.
+    pub async fn get_headers(&mut self, folder: &str, uid: u32) -> Result<Option<EmailFull>> {
+        retry_read!(self.get_headers_once(folder, uid))
+    }
+
+    async fn get_headers_once(&mut self, folder: &str, uid: u32) -> Result<Option<EmailFull>> {
+        self.ensure_selected(folder).await?;
+        let session = self.session()?;
+        let stream = session
+            .uid_fetch(uid.to_string(), HEADER_FETCH_ITEMS)
+            .await?;
+        let fetches: Vec<Fetch> = stream.try_collect().await?;
+        let Some(fetch) = requested_fetch(fetches, uid) else {
+            return Ok(None);
+        };
+        let header = fetch
+            .header()
+            .filter(|header| header.len() <= MAX_EMAIL_BYTES)
+            .context("Email has no header (or exceeds size cap)")?;
+        Ok(Some(email::parse_email_no_html(
+            uid,
+            folder,
+            header,
+            parse_flags(&fetch),
+        )))
+    }
+
     /// The FETCH response for message `uid` of `folder` with its body, flags
     /// and arrival time; `None` when the folder has no such message.
     async fn fetch_message_once(&mut self, folder: &str, uid: u32) -> Result<Option<Fetch>> {
@@ -1717,14 +1796,20 @@ impl ImapClient {
             {
                 uid_set = format!("{oldest}:{newest}");
             }
-            let stream = session.uid_fetch(&uid_set, "(UID INTERNALDATE)").await?;
+            // In a sent folder the Date header too, still tens of bytes.
+            let items = if post_filter.date_header {
+                "(UID INTERNALDATE BODY.PEEK[HEADER.FIELDS (DATE)])"
+            } else {
+                "(UID INTERNALDATE)"
+            };
+            let stream = session.uid_fetch(&uid_set, items).await?;
             let fetches: Vec<Fetch> = stream.try_collect().await?;
             // A missing INTERNALDATE keeps the row — same policy as
             // `time_matches`. Rows absent from the response entirely
             // (expunged since the SEARCH) drop out with the retain.
             let keep: HashSet<u32> = fetches
                 .iter()
-                .filter(|f| post_filter.time_matches(f.internal_date().map(|d| d.timestamp())))
+                .filter(|f| post_filter.time_matches(post_filter.instant_of(f)))
                 .filter_map(|f| f.uid)
                 .collect();
             uids.retain(|uid| keep.contains(uid));
@@ -2835,6 +2920,14 @@ pub fn folder_names_shown(names: &[String]) -> String {
 fn safe_display_name(name: &str) -> Option<String> {
     util::decode_modified_utf7(name)
         .filter(|decoded| crate::email::sanitize_external_str(decoded) == *decoded)
+}
+
+/// The SEARCH key for the email whose Message-ID is `id`, given with or
+/// without its angle brackets; `None` when nothing of it is left, since
+/// `HEADER Message-ID ""` would match every message that has one.
+pub fn message_id_criterion(id: &str) -> Option<String> {
+    let clean = util::clean_message_id(id.trim());
+    (!clean.trim().is_empty()).then(|| format!("HEADER Message-ID \"{clean}\""))
 }
 
 /// Classify a folder name against the well-known role lists. Returns a
@@ -4221,6 +4314,7 @@ mod tests {
             }),
             to: vec![],
             cc: vec![],
+            bcc: vec![],
             reply_to: vec![],
             subject: subject.to_string(),
             date: None,

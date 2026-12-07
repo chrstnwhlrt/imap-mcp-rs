@@ -192,10 +192,14 @@ impl DraftAccount {
 /// and the Date in UTC, while desktop clients write their sending domain and
 /// the local UTC offset. Setting them explicitly makes the draft
 /// indistinguishable from a hand-written one.
+///
+/// Returns the Message-ID as rows show it (`<id>`) as well: the response
+/// carries it, the handle by which the draft is found again once a mail
+/// program has saved it under a new UID.
 fn stamp_identity_headers<'a>(
     builder: MessageBuilder<'a>,
     message_id_domain: &str,
-) -> MessageBuilder<'a> {
+) -> (MessageBuilder<'a>, String) {
     let message_id = format!(
         "{}@{}",
         uuid::Uuid::new_v4().simple(),
@@ -204,9 +208,11 @@ fn stamp_identity_headers<'a>(
     let date = jiff::ZonedDateTime::now()
         .strftime("%a, %d %b %Y %H:%M:%S %z")
         .to_string();
-    builder
+    let shown = format!("<{message_id}>");
+    let builder = builder
         .message_id(message_id)
-        .header("Date", mail_builder::headers::raw::Raw::new(date))
+        .header("Date", mail_builder::headers::raw::Raw::new(date));
+    (builder, shown)
 }
 
 // ========== Request types ==========
@@ -234,6 +240,8 @@ pub struct DraftReplyRequest {
     pub reply_all: Option<bool>,
     #[schemars(description = "More addresses to put in copy (CC), one per entry.")]
     pub cc: Option<Vec<String>>,
+    #[schemars(description = "Addresses in blind copy (BCC), hidden from the other recipients.")]
+    pub bcc: Option<Vec<String>>,
     #[schemars(
         description = "Files to attach, one per entry: a saved_to path from download_attachment. For an image inside the text, pass {path, inline: true, cid: \"logo\"} and write ![Logo](cid:logo) in body where it belongs."
     )]
@@ -263,6 +271,8 @@ pub struct DraftForwardRequest {
     pub body: Option<String>,
     #[schemars(description = "Addresses to put in copy (CC), one per entry.")]
     pub cc: Option<Vec<String>>,
+    #[schemars(description = "Addresses in blind copy (BCC), hidden from the other recipients.")]
+    pub bcc: Option<Vec<String>>,
     #[schemars(
         description = "Files to attach, one per entry: a saved_to path from download_attachment. For an image inside the text, pass {path, inline: true, cid: \"logo\"} and write ![Logo](cid:logo) in body where it belongs."
     )]
@@ -443,18 +453,22 @@ const SAVED_AS_DRAFT: &str = "as a draft in Drafts; nothing was sent, the user s
 /// What a revision leaves out, taken from the draft it replaces. A model
 /// revising a draft sends the new text and `replaces_uid`, not the
 /// addresses and the subject again: Gemma failed twice on the missing
-/// `to` and `subject` before its third call carried them.
+/// `to` and `subject` before its third call carried them. The blind copies
+/// come along the same way: on 07.12.2026 the user set them on a dozen
+/// replies by hand, and one reply went out without them.
 struct Revision {
     to: Vec<String>,
     cc: Vec<String>,
+    bcc: Vec<String>,
     subject: String,
 }
 
 impl Revision {
     /// The recipients and the subject of draft `uid`, as entries the
-    /// recipient check takes (`Name <address>`); `None` when there is no
-    /// such draft.
-    async fn of(client_arc: &Arc<Mutex<ImapClient>>, uid: u32) -> Result<Option<Self>, String> {
+    /// recipient check takes (`Name <address>`). Read before anything is
+    /// saved: a `replaces_uid` that names no draft is the error, where it
+    /// used to save the new draft beside the one it was meant to replace.
+    async fn of(client_arc: &Arc<Mutex<ImapClient>>, uid: u32) -> Result<Self, String> {
         let entry = |a: &crate::email::EmailAddress| match a.name.as_deref() {
             Some(name) if !name.trim().is_empty() => format!("{name} <{}>", a.address),
             _ => a.address.clone(),
@@ -470,14 +484,31 @@ impl Revision {
             }
             Err(e) => return Err(error_json(&client.check_error(e).to_string())),
         };
-        match client.get_email(&drafts, uid).await {
-            Ok(draft) => Ok(draft.map(|draft| Self {
+        match client.get_headers(&drafts, uid).await {
+            Ok(Some(draft)) => Ok(Self {
                 to: draft.to.iter().map(entry).collect(),
                 cc: draft.cc.iter().map(entry).collect(),
+                bcc: draft.bcc.iter().map(entry).collect(),
                 subject: draft.subject,
-            })),
+            }),
+            Ok(None) => Err(error_json(&format!(
+                "There is no draft with uid {uid}, so nothing was saved. A mail program such as \
+                 Outlook saves a draft it opens under a new uid: find it with list_drafts or \
+                 with search_emails by its message_id, then pass that uid."
+            ))),
             Err(e) => Err(error_json(&client.check_error(e).to_string())),
         }
+    }
+}
+
+/// The draft a call replaces, `None` without `replaces_uid`.
+async fn replaced(
+    client_arc: &Arc<Mutex<ImapClient>>,
+    replaces_uid: Option<u32>,
+) -> Result<Option<Revision>, String> {
+    match replaces_uid {
+        Some(uid) => Revision::of(client_arc, uid).await.map(Some),
+        None => Ok(None),
     }
 }
 
@@ -485,57 +516,87 @@ impl Revision {
 struct DraftFields {
     to: Option<Vec<String>>,
     cc: Option<Vec<String>>,
+    bcc: Option<Vec<String>>,
     subject: Option<String>,
     /// Whether the tool takes a subject; a forward derives its own.
     takes_subject: bool,
 }
 
-/// `fields` complete. A revision (`replaces_uid`) keeps what it leaves out
-/// of `to`, `cc` and the subject from the draft it replaces; a new draft
+/// `fields` complete. A revision keeps what it leaves out of `to`, `cc`,
+/// `bcc` and the subject from the draft it replaces (`old`); a new draft
 /// that leaves out `to` or the subject is the error naming everything
-/// missing at once.
-async fn revised(
-    client_arc: &Arc<Mutex<ImapClient>>,
-    replaces_uid: Option<u32>,
+/// missing at once. The second value lists the blind copies of the old
+/// draft that a `bcc` the call gives leaves out (see [`kept_bcc`]).
+fn completed(
     mut fields: DraftFields,
-) -> Result<DraftFields, String> {
+    old: Option<Revision>,
+) -> Result<(DraftFields, Vec<String>), String> {
     fields.to = fields.to.filter(|t| !t.is_empty());
-    let subject_missing = fields.takes_subject && fields.subject.is_none();
-    let required_missing = fields.to.is_none() || subject_missing;
-    let (missing, what) = match (fields.to.is_none(), subject_missing) {
-        (true, true) => ("to and subject are", "recipients and the subject"),
-        (true, false) => ("to is", "recipients"),
-        _ => ("subject is", "subject"),
-    };
-    let Some(uid) = replaces_uid else {
-        if required_missing {
+    let Some(old) = old else {
+        let subject_missing = fields.takes_subject && fields.subject.is_none();
+        let missing = match (fields.to.is_none(), subject_missing) {
+            (true, true) => Some(("to and subject are", "recipients and the subject")),
+            (true, false) => Some(("to is", "recipients")),
+            (false, true) => Some(("subject is", "subject")),
+            (false, false) => None,
+        };
+        if let Some((missing, what)) = missing {
             return Err(error_json(&format!(
                 "{missing} missing: pass the {what}. A revision with replaces_uid keeps those of \
                  the draft it replaces."
             )));
         }
-        return Ok(fields);
-    };
-    if !required_missing && fields.cc.is_some() {
-        return Ok(fields);
-    }
-    let Some(old) = Revision::of(client_arc, uid).await? else {
-        if required_missing {
-            return Err(error_json(&format!(
-                "{missing} missing, and there is no draft with uid {uid} to keep them from: pass \
-                 the {what}, or a draft's uid from list_drafts as replaces_uid."
-            )));
-        }
-        // Only the cc was left to keep: the draft goes ahead without one,
-        // and the reply says the uid named no draft (`replace_warning`).
-        return Ok(fields);
+        return Ok((fields, Vec::new()));
     };
     fields.to = fields.to.or(Some(old.to));
     fields.cc = fields.cc.or(Some(old.cc));
     if fields.takes_subject {
         fields.subject = fields.subject.or(Some(old.subject));
     }
-    Ok(fields)
+    let (bcc, dropped) = kept_bcc(fields.bcc.take(), Some(old.bcc.as_slice()));
+    fields.bcc = bcc;
+    Ok((fields, dropped))
+}
+
+/// The blind copies of a draft: those the call gives, or, where a revision
+/// gives none, those of the draft it replaces (`old`). The second value is
+/// what a given list leaves out of the old one, by address: a model that
+/// passed one address to add it removed the others, which the response
+/// then names (`bcc_warning`). A reply derives its `to` and `cc` from the
+/// email it answers, but never a blind copy, so this holds for all three
+/// tools alike.
+fn kept_bcc(
+    given: Option<Vec<String>>,
+    old: Option<&[String]>,
+) -> (Option<Vec<String>>, Vec<String>) {
+    let Some(old) = old else {
+        return (given, Vec::new());
+    };
+    let Some(given) = given else {
+        return (Some(old.to_vec()), Vec::new());
+    };
+    let address = |entry: &str| {
+        parse_recipient(entry)
+            .map_or_else(|_| entry.trim().to_lowercase(), |(_, a)| a.to_lowercase())
+    };
+    let kept: Vec<String> = given.iter().map(|entry| address(entry)).collect();
+    let dropped = old
+        .iter()
+        .map(|entry| address(entry))
+        .filter(|a| !kept.contains(a))
+        .collect();
+    (Some(given), dropped)
+}
+
+/// The `bcc_warning` of a revision whose `bcc` left out blind copies of the
+/// draft it replaces.
+fn bcc_warning(response: &mut serde_json::Value, dropped: &[String]) {
+    if !dropped.is_empty() {
+        response["bcc_warning"] = serde_json::json!(format!(
+            "The replaced draft also had these addresses in bcc, which this version does not: {}",
+            dropped.join(", ")
+        ));
+    }
 }
 
 /// Common tail of all three draft tools: report the new draft's UID, honour
@@ -548,7 +609,9 @@ async fn revised(
 /// A `replaces_uid` equal to the new draft's own UID deletes nothing: the
 /// UID did not exist when the call came in (the server hands out the next
 /// free one), so it named no older draft, and deleting it would throw away
-/// the draft just written.
+/// the draft just written. The draft tools refuse such a UID before they
+/// save (see [`Revision::of`]); the guard stays for a server that reuses
+/// UIDs under a new UIDVALIDITY.
 async fn finish_draft(
     client_arc: &Arc<Mutex<ImapClient>>,
     uid: Option<u32>,
@@ -656,6 +719,15 @@ pub async fn draft_reply(server: &ImapMcpServer, req: DraftReplyRequest) -> Tool
         Ok(list) => list,
         Err(e) => return Err(error_json(&e)),
     };
+    if let Err(e) = parse_recipients(req.bcc.as_deref()) {
+        return Err(error_json(&e));
+    }
+    let old = replaced(&client_arc, req.replaces_uid).await?;
+    let (bcc, bcc_dropped) = kept_bcc(req.bcc, old.as_ref().map(|o| o.bcc.as_slice()));
+    let bcc = match parse_recipients(bcc.as_deref()) {
+        Ok(list) => list,
+        Err(e) => return Err(error_json(&e)),
+    };
     let acct = DraftAccount::from_config(account_config);
 
     // A reply carries no attachments, but the images its quote shows (a
@@ -705,20 +777,11 @@ pub async fn draft_reply(server: &ImapMcpServer, req: DraftReplyRequest) -> Tool
 
     let mut builder = MessageBuilder::new().subject(&subject);
     builder = apply_from(builder, &acct.from, acct.display_name.as_deref());
-    builder = stamp_identity_headers(builder, &acct.message_id_domain);
-
-    // to_list / cc_list are already sanitized above at construction time.
-    // CRITICAL: mail-builder's `.to()` / `.cc()` OVERWRITE on each call, so
-    // the previous per-address loop silently dropped every recipient except
-    // the last. Pass a full list at once — mail-builder converts it to
-    // `Address::List` which preserves every entry. Display names from the
-    // original are carried along (desktop clients keep `Name <addr>` in To).
-    if !to_list.is_empty() {
-        builder = builder.to(to_address_list(&to_list));
-    }
-    if !cc_list.is_empty() {
-        builder = builder.cc(to_address_list(&cc_list));
-    }
+    let message_id;
+    (builder, message_id) = stamp_identity_headers(builder, &acct.message_id_domain);
+    // Sanitized at construction. Display names from the original are
+    // carried along (desktop clients keep `Name <addr>` in To).
+    builder = addressed(builder, &to_list, &cc_list, &bcc);
 
     let has_threading;
     (builder, has_threading) = apply_threading_headers(builder, &original);
@@ -730,37 +793,73 @@ pub async fn draft_reply(server: &ImapMcpServer, req: DraftReplyRequest) -> Tool
         Err(e) => return Err(error_json(&format!("Failed to build MIME message: {e}"))),
     };
 
-    let save_result = {
+    let mut response = serde_json::json!({
+        "status": "ok",
+        "account": acct.name,
+        "message_id": message_id,
+        "from": acct.from,
+        "to": addresses_only(&to_list),
+        "cc": addresses_only(&cc_list),
+        "bcc": addresses_only(&bcc),
+        "subject": subject,
+        "body_preview": truncate(&plain_body, 500),
+    });
+    bcc_warning(&mut response, &bcc_dropped);
+    if !has_threading {
+        // Named symmetrically with the `replace_warning` set in
+        // `remove_replaced_draft` — both can appear on the same
+        // response, so neither may claim the generic key.
+        response["threading_warning"] = serde_json::json!(
+            "Original email has no Message-ID. Reply was created without threading headers (In-Reply-To/References) — it may not appear in the same thread in the recipient's mail client."
+        );
+    }
+    if let Some(notice) = inline_notice {
+        response["inline_warning"] = serde_json::Value::String(notice);
+    }
+    save_and_finish(&client_arc, &message_bytes, req.replaces_uid, response).await
+}
+
+/// `builder` with its recipients, each list passed once: mail-builder's
+/// `.to()` / `.cc()` / `.bcc()` OVERWRITE on each call, so the earlier
+/// per-address loop silently dropped every recipient except the last. A
+/// full list becomes an `Address::List`, which keeps every entry. An empty
+/// list sets no header.
+fn addressed<'a>(
+    mut builder: MessageBuilder<'a>,
+    to: &[Recipient],
+    cc: &[Recipient],
+    bcc: &[Recipient],
+) -> MessageBuilder<'a> {
+    if !to.is_empty() {
+        builder = builder.to(to_address_list(to));
+    }
+    if !cc.is_empty() {
+        builder = builder.cc(to_address_list(cc));
+    }
+    if !bcc.is_empty() {
+        builder = builder.bcc(to_address_list(bcc));
+    }
+    builder
+}
+
+/// Save `message_bytes` as a draft and answer with `response`, which
+/// [`finish_draft`] completes with the new UID and the replaced draft. The
+/// account is locked for the save alone.
+async fn save_and_finish(
+    client_arc: &Arc<Mutex<ImapClient>>,
+    message_bytes: &[u8],
+    replaces_uid: Option<u32>,
+    response: serde_json::Value,
+) -> ToolResult {
+    let saved = {
         let mut client = client_arc.lock().await;
         client
-            .save_draft(&message_bytes)
+            .save_draft(message_bytes)
             .await
             .map_err(|e| client.check_error(e))
     };
-    match save_result {
-        Ok(new_uid) => {
-            let mut response = serde_json::json!({
-                "status": "ok",
-                "account": acct.name,
-                "from": acct.from,
-                "to": addresses_only(&to_list),
-                "cc": addresses_only(&cc_list),
-                "subject": subject,
-                "body_preview": truncate(&plain_body, 500),
-            });
-            if !has_threading {
-                // Named symmetrically with the `replace_warning` set in
-                // `remove_replaced_draft` — both can appear on the same
-                // response, so neither may claim the generic key.
-                response["threading_warning"] = serde_json::json!(
-                    "Original email has no Message-ID. Reply was created without threading headers (In-Reply-To/References) — it may not appear in the same thread in the recipient's mail client."
-                );
-            }
-            if let Some(notice) = inline_notice {
-                response["inline_warning"] = serde_json::Value::String(notice);
-            }
-            finish_draft(&client_arc, new_uid, req.replaces_uid, response).await
-        }
+    match saved {
+        Ok(new_uid) => finish_draft(client_arc, new_uid, replaces_uid, response).await,
         Err(e) => Err(error_json(&format!("Failed to save draft: {e}"))),
     }
 }
@@ -780,20 +879,26 @@ pub async fn draft_forward(server: &ImapMcpServer, req: DraftForwardRequest) -> 
             "Forward body exceeds {MAX_BODY_BYTES}-byte cap"
         )));
     }
+    // Before any IMAP traffic — see draft_reply.
+    if let Err(e) = check_given(&[req.to.as_deref(), req.cc.as_deref(), req.bcc.as_deref()]) {
+        return Err(error_json(&e));
+    }
     let fields = DraftFields {
         to: req.to,
         cc: req.cc,
+        bcc: req.bcc,
         subject: None,
         takes_subject: false,
     };
-    let fields = revised(&client_arc, req.replaces_uid, fields).await?;
-    // Before the original is fetched — see draft_reply.
-    let (to, cc) = match (
+    let old = replaced(&client_arc, req.replaces_uid).await?;
+    let (fields, bcc_dropped) = completed(fields, old)?;
+    let (to, cc, bcc) = match (
         required_recipients(fields.to.as_deref().unwrap_or_default()),
         parse_recipients(fields.cc.as_deref()),
+        parse_recipients(fields.bcc.as_deref()),
     ) {
-        (Ok(to), Ok(cc)) => (to, cc),
-        (Err(e), _) | (_, Err(e)) => return Err(error_json(&e)),
+        (Ok(to), Ok(cc), Ok(bcc)) => (to, cc, bcc),
+        (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => return Err(error_json(&e)),
     };
     let acct = DraftAccount::from_config(account_config);
 
@@ -839,17 +944,12 @@ pub async fn draft_forward(server: &ImapMcpServer, req: DraftForwardRequest) -> 
 
     let mut builder = MessageBuilder::new().subject(&subject);
     builder = apply_from(builder, &acct.from, acct.display_name.as_deref());
-    builder = stamp_identity_headers(builder, &acct.message_id_domain);
-
-    // Pass each list once; `.to()` / `.cc()` overwrite on repeat calls (same
-    // bug that affected draft_reply before the fix). The response below
-    // echoes the parsed addresses — echoing the RAW request values instead
-    // would claim recipients the saved headers do not carry (e.g. with an
-    // injected `\r\nBcc:` stripped out).
-    builder = builder.to(to_address_list(&to));
-    if !cc.is_empty() {
-        builder = builder.cc(to_address_list(&cc));
-    }
+    let message_id;
+    (builder, message_id) = stamp_identity_headers(builder, &acct.message_id_domain);
+    // The response below echoes the parsed addresses — echoing the RAW
+    // request values instead would claim recipients the saved headers do not
+    // carry (e.g. with an injected `\r\nBcc:` stripped out).
+    builder = addressed(builder, &to, &cc, &bcc);
 
     builder = apply_bodies_and_attachments(builder, &plain_body, &html_body, prepared);
 
@@ -858,31 +958,22 @@ pub async fn draft_forward(server: &ImapMcpServer, req: DraftForwardRequest) -> 
         Err(e) => return Err(error_json(&format!("Failed to build MIME message: {e}"))),
     };
 
-    let save_result = {
-        let mut client = client_arc.lock().await;
-        client
-            .save_draft(&message_bytes)
-            .await
-            .map_err(|e| client.check_error(e))
-    };
-    match save_result {
-        Ok(new_uid) => {
-            let mut response = serde_json::json!({
-                "status": "ok",
-                "account": acct.name,
-                "from": acct.from,
-                "to": addresses_only(&to),
-                "cc": addresses_only(&cc),
-                "subject": subject,
-                "body_preview": truncate(&plain_body, 500),
-            });
-            if let Some(notice) = inline_notice {
-                response["inline_warning"] = serde_json::Value::String(notice);
-            }
-            finish_draft(&client_arc, new_uid, req.replaces_uid, response).await
-        }
-        Err(e) => Err(error_json(&format!("Failed to save draft: {e}"))),
+    let mut response = serde_json::json!({
+        "status": "ok",
+        "account": acct.name,
+        "message_id": message_id,
+        "from": acct.from,
+        "to": addresses_only(&to),
+        "cc": addresses_only(&cc),
+        "bcc": addresses_only(&bcc),
+        "subject": subject,
+        "body_preview": truncate(&plain_body, 500),
+    });
+    bcc_warning(&mut response, &bcc_dropped);
+    if let Some(notice) = inline_notice {
+        response["inline_warning"] = serde_json::Value::String(notice);
     }
+    save_and_finish(&client_arc, &message_bytes, req.replaces_uid, response).await
 }
 
 pub async fn draft_email(server: &ImapMcpServer, req: DraftEmailRequest) -> ToolResult {
@@ -898,13 +989,19 @@ pub async fn draft_email(server: &ImapMcpServer, req: DraftEmailRequest) -> Tool
             "Draft body exceeds {MAX_BODY_BYTES}-byte cap"
         )));
     }
+    // Before any IMAP traffic — see draft_reply.
+    if let Err(e) = check_given(&[req.to.as_deref(), req.cc.as_deref(), req.bcc.as_deref()]) {
+        return Err(error_json(&e));
+    }
     let fields = DraftFields {
         to: req.to,
         cc: req.cc,
+        bcc: req.bcc,
         subject: req.subject,
         takes_subject: true,
     };
-    let fields = revised(&client_arc, req.replaces_uid, fields).await?;
+    let old = replaced(&client_arc, req.replaces_uid).await?;
+    let (fields, bcc_dropped) = completed(fields, old)?;
     let subject = fields.subject.unwrap_or_default();
     if subject.len() > MAX_SUBJECT_BYTES {
         return Err(error_json(&format!(
@@ -914,7 +1011,7 @@ pub async fn draft_email(server: &ImapMcpServer, req: DraftEmailRequest) -> Tool
     let (to, cc, bcc) = match (
         required_recipients(fields.to.as_deref().unwrap_or_default()),
         parse_recipients(fields.cc.as_deref()),
-        parse_recipients(req.bcc.as_deref()),
+        parse_recipients(fields.bcc.as_deref()),
     ) {
         (Ok(to), Ok(cc), Ok(bcc)) => (to, cc, bcc),
         (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => return Err(error_json(&e)),
@@ -943,19 +1040,9 @@ pub async fn draft_email(server: &ImapMcpServer, req: DraftEmailRequest) -> Tool
     let subject = sanitize_header_value(&subject);
     let mut builder = MessageBuilder::new().subject(&subject);
     builder = apply_from(builder, &acct.from, acct.display_name.as_deref());
-    builder = stamp_identity_headers(builder, &acct.message_id_domain);
-
-    // Pass each list once — mail-builder's `.to()` / `.cc()` / `.bcc()`
-    // OVERWRITE on repeat calls, so the per-address loop silently dropped
-    // every recipient except the last. The response echoes the parsed
-    // addresses, i.e. what the saved headers actually carry.
-    builder = builder.to(to_address_list(&to));
-    if !cc.is_empty() {
-        builder = builder.cc(to_address_list(&cc));
-    }
-    if !bcc.is_empty() {
-        builder = builder.bcc(to_address_list(&bcc));
-    }
+    let message_id;
+    (builder, message_id) = stamp_identity_headers(builder, &acct.message_id_domain);
+    builder = addressed(builder, &to, &cc, &bcc);
 
     builder = apply_bodies_and_attachments(builder, &plain_body, &html_body, prepared);
 
@@ -964,40 +1051,39 @@ pub async fn draft_email(server: &ImapMcpServer, req: DraftEmailRequest) -> Tool
         Err(e) => return Err(error_json(&format!("Failed to build MIME message: {e}"))),
     };
 
-    let save_result = {
-        let mut client = client_arc.lock().await;
-        client
-            .save_draft(&message_bytes)
-            .await
-            .map_err(|e| client.check_error(e))
-    };
-    match save_result {
-        Ok(new_uid) => {
-            let mut response = serde_json::json!({
-                "status": "ok",
-                "account": acct.name,
-                "from": acct.from,
-                // The sanitized values that went into the headers, matching
-                // reply — echoing the raw input would claim recipients or a
-                // subject the saved draft does not carry.
-                "to": addresses_only(&to),
-                "cc": addresses_only(&cc),
-                "bcc": addresses_only(&bcc),
-                "subject": subject,
-                // The rendered text, not the raw input — matching reply and
-                // forward. With inline images the two differ: the input still
-                // carries `![alt](cid:…)` markers, the saved message carries
-                // the `[alt]` placeholders. A preview showing markers would
-                // claim the mail contains something it does not.
-                "body_preview": truncate(&plain_body, 500),
-            });
-            if let Some(notice) = inline_notice {
-                response["inline_warning"] = serde_json::Value::String(notice);
-            }
-            finish_draft(&client_arc, new_uid, req.replaces_uid, response).await
-        }
-        Err(e) => Err(error_json(&format!("Failed to save draft: {e}"))),
+    let mut response = serde_json::json!({
+        "status": "ok",
+        "account": acct.name,
+        "message_id": message_id,
+        "from": acct.from,
+        // The sanitized values that went into the headers, matching reply —
+        // echoing the raw input would claim recipients or a subject the
+        // saved draft does not carry.
+        "to": addresses_only(&to),
+        "cc": addresses_only(&cc),
+        "bcc": addresses_only(&bcc),
+        "subject": subject,
+        // The rendered text, not the raw input — matching reply and forward.
+        // With inline images the two differ: the input still carries
+        // `![alt](cid:…)` markers, the saved message carries the `[alt]`
+        // placeholders. A preview showing markers would claim the mail
+        // contains something it does not.
+        "body_preview": truncate(&plain_body, 500),
+    });
+    bcc_warning(&mut response, &bcc_dropped);
+    if let Some(notice) = inline_notice {
+        response["inline_warning"] = serde_json::Value::String(notice);
     }
+    save_and_finish(&client_arc, &message_bytes, req.replaces_uid, response).await
+}
+
+/// The addresses a call gives, each list checked as it stands: a malformed
+/// one is the caller's to fix, before any IMAP traffic.
+fn check_given(lists: &[Option<&[String]>]) -> Result<(), String> {
+    for list in lists {
+        parse_recipients(*list)?;
+    }
+    Ok(())
 }
 
 pub async fn delete_draft(server: &ImapMcpServer, req: DeleteDraftRequest) -> ToolResult {
@@ -1881,6 +1967,114 @@ mod tests {
         assert!(w.contains("812") && w.contains("not deleted"));
     }
 
+    fn list(entries: &[&str]) -> Vec<String> {
+        entries.iter().map(|e| (*e).to_string()).collect()
+    }
+
+    /// A revision that gives no bcc keeps the blind copies of the draft it
+    /// replaces; one that gives a list keeps that list, and names what it
+    /// leaves out of the old one, compared by address alone.
+    #[test]
+    fn a_revision_keeps_the_blind_copies_it_leaves_out() {
+        let old = list(&["Marco <marco@example.com>", "jannis@example.com"]);
+        assert_eq!(
+            kept_bcc(None, Some(old.as_slice())),
+            (Some(old.clone()), Vec::new())
+        );
+        let (bcc, dropped) = kept_bcc(Some(list(&["MARCO@example.com"])), Some(old.as_slice()));
+        assert_eq!(bcc, Some(list(&["MARCO@example.com"])));
+        assert_eq!(dropped, ["jannis@example.com"]);
+        let (_, dropped) = kept_bcc(Some(Vec::new()), Some(old.as_slice()));
+        assert_eq!(dropped, ["marco@example.com", "jannis@example.com"]);
+        // A new draft keeps what it gives, and drops nothing.
+        assert_eq!(
+            kept_bcc(Some(list(&["a@example.com"])), None),
+            (Some(list(&["a@example.com"])), Vec::new())
+        );
+        assert_eq!(kept_bcc(None, None), (None, Vec::new()));
+    }
+
+    #[test]
+    fn a_bcc_left_out_is_named_in_the_response() {
+        let mut response = serde_json::json!({"status": "ok"});
+        bcc_warning(&mut response, &[]);
+        assert!(response.get("bcc_warning").is_none());
+        bcc_warning(
+            &mut response,
+            &list(&["marco@example.com", "jannis@example.com"]),
+        );
+        assert_eq!(
+            response["bcc_warning"],
+            "The replaced draft also had these addresses in bcc, which this version does not: \
+             marco@example.com, jannis@example.com"
+        );
+    }
+
+    /// What a revision leaves out of `to`, `cc`, `bcc` and the subject
+    /// comes from the draft it replaces; a new draft without `to` or the
+    /// subject is one error naming both.
+    #[test]
+    fn a_revision_completes_its_fields_from_the_replaced_draft() {
+        let given = |to: Option<Vec<String>>, bcc: Option<Vec<String>>| DraftFields {
+            to,
+            cc: None,
+            bcc,
+            subject: None,
+            takes_subject: true,
+        };
+        let old = || Revision {
+            to: list(&["Bob <bob@example.com>"]),
+            cc: list(&["carol@example.com"]),
+            bcc: list(&["marco@example.com"]),
+            subject: "Angebot".into(),
+        };
+        let (fields, dropped) = completed(given(None, None), Some(old())).unwrap();
+        assert_eq!(fields.to, Some(list(&["Bob <bob@example.com>"])));
+        assert_eq!(fields.cc, Some(list(&["carol@example.com"])));
+        assert_eq!(fields.bcc, Some(list(&["marco@example.com"])));
+        assert_eq!(fields.subject.as_deref(), Some("Angebot"));
+        assert_eq!(dropped, Vec::<String>::new());
+        // An empty `to` counts as left out: a draft needs one.
+        let (fields, dropped) = completed(
+            given(Some(Vec::new()), Some(list(&["simon@example.com"]))),
+            Some(old()),
+        )
+        .unwrap();
+        assert_eq!(fields.to, Some(list(&["Bob <bob@example.com>"])));
+        assert_eq!(fields.bcc, Some(list(&["simon@example.com"])));
+        assert_eq!(dropped, ["marco@example.com"]);
+
+        let err = completed(given(None, None), None).err().unwrap();
+        assert!(err.contains("to and subject are missing"), "{err}");
+        let err = completed(given(Some(list(&["a@example.com"])), None), None)
+            .err()
+            .unwrap();
+        assert!(err.contains("subject is missing"), "{err}");
+    }
+
+    /// The Message-ID a draft response names is the one its header carries,
+    /// and a blind copy lands in the header of the saved message.
+    #[test]
+    fn the_draft_carries_the_message_id_and_bcc_it_reports() {
+        let builder = MessageBuilder::new()
+            .from("me@example.com")
+            .subject("x")
+            .text_body("y");
+        let (builder, shown) = stamp_identity_headers(builder, "example.com");
+        let bcc = parse_recipients(Some(&list(&["Marco <marco@example.com>"]))).unwrap();
+        let to = parse_recipients(Some(&list(&["kunde@example.com"]))).unwrap();
+        let raw = addressed(builder, &to, &[], &bcc).write_to_vec().unwrap();
+        let parsed = crate::email::parse_email(1, "Drafts", &raw, vec![]);
+        assert_eq!(parsed.message_id.as_deref(), Some(shown.as_str()));
+        assert!(
+            shown.starts_with('<') && shown.ends_with("@example.com>"),
+            "{shown}"
+        );
+        assert_eq!(parsed.bcc.len(), 1);
+        assert_eq!(parsed.bcc[0].address, "marco@example.com");
+        assert!(parsed.cc.is_empty());
+    }
+
     #[test]
     fn note_replacement_warns_and_keeps_the_error_text() {
         let msg = "Unknown Mailbox: Drafts".to_string();
@@ -1900,6 +2094,7 @@ mod tests {
             from: from.map(addr),
             to: to.into_iter().map(addr).collect(),
             cc: cc.into_iter().map(addr).collect(),
+            bcc: vec![],
             reply_to: vec![],
             subject: subject.to_string(),
             date: None,
@@ -2410,6 +2605,7 @@ mod tests {
                 to: Some(vec![]),
                 body: None,
                 cc: None,
+                bcc: None,
                 attachments: None,
                 replaces_uid: None,
             },

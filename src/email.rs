@@ -190,6 +190,11 @@ pub struct EmailSummary {
     /// Number of CC recipients. Addresses aren't echoed in summaries to
     /// keep the payload bounded — use `get_email` when you need them.
     pub cc_count: usize,
+    /// Number of BCC recipients, only where the message names some: in
+    /// practice a draft or a sent email of the user's, since a sender's
+    /// mail program strips the header from what it sends.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub bcc_count: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub message_id: Option<String>,
     /// Threading hints passed through so callers can cluster by
@@ -239,8 +244,32 @@ impl EmailSummary {
         if let Some(n) = self.thread_message_count {
             v.insert("thread_message_count".into(), n.into());
         }
+        if self.bcc_count > 0 {
+            v.insert("bcc_count".into(), self.bcc_count.into());
+        }
         serde_json::Value::Object(v)
     }
+
+    /// [`Self::compact`] with the `message_id` after the `uid`: the handle
+    /// that stays when a mail program saves a draft under a new UID, as
+    /// Outlook does with every draft it opens.
+    pub fn compact_with_message_id(&self) -> serde_json::Value {
+        let mut row = self.compact();
+        if let (Some(id), Some(fields)) = (&self.message_id, row.as_object_mut()) {
+            let at = fields
+                .keys()
+                .position(|k| k == "uid")
+                .map_or(fields.len(), |i| i + 1);
+            fields.shift_insert(at, "message_id".into(), id.as_str().into());
+        }
+        row
+    }
+}
+
+/// For `skip_serializing_if`: a count that is zero says nothing.
+#[allow(clippy::trivially_copy_pass_by_ref)] // the signature serde calls
+const fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
 /// One email in full, as `get_email` and `get_thread` return it. Serialized
@@ -262,6 +291,11 @@ pub struct EmailFull {
     pub from: Option<EmailAddress>,
     pub to: Vec<EmailAddress>,
     pub cc: Vec<EmailAddress>,
+    /// The blind copies (`Bcc`), only where the message names some: the
+    /// user's own drafts and sent emails. Absent otherwise, so the response
+    /// keeps the shape the texts were measured with.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub bcc: Vec<EmailAddress>,
     /// Where the sender asks replies to go (`Reply-To`), empty without the
     /// header. Read by `draft_reply`; not part of the response, which keeps
     /// the shape the texts were measured with.
@@ -401,6 +435,7 @@ fn parse_email_inner(
             from: None,
             to: vec![],
             cc: vec![],
+            bcc: vec![],
             reply_to: vec![],
             subject: String::new(),
             date: None,
@@ -437,6 +472,10 @@ fn email_from_message(
 
     let cc = message
         .cc()
+        .map_or_default(|list| EmailAddress::list_from_address(&list));
+
+    let bcc = message
+        .bcc()
         .map_or_default(|list| EmailAddress::list_from_address(&list));
 
     let reply_to = message
@@ -512,6 +551,7 @@ fn email_from_message(
         from,
         to,
         cc,
+        bcc,
         reply_to,
         subject,
         date,
@@ -699,6 +739,25 @@ fn serialize_shown<S: serde::Serializer>(value: &Option<String>, s: S) -> Result
         Some(utc) => s.serialize_some(&shown_local(utc)),
         None => s.serialize_none(),
     }
+}
+
+/// The `Date` of a header block (a message's headers, or some of them) in
+/// Unix seconds, the instant a row's `date` shows; `None` without a usable
+/// one.
+pub fn header_date_unix(headers: &[u8]) -> Option<i64> {
+    let message = mail_parser::MessageParser::default().parse_headers(headers)?;
+    let date = message.date()?;
+    jiff::Timestamp::from_second(date.to_timestamp())
+        .ok()
+        .map(jiff::Timestamp::as_second)
+}
+
+/// A row's `date` (UTC ISO 8601, see [`EmailSummary::date`]) in Unix
+/// seconds; `None` for a value that is no timestamp.
+pub fn utc_iso_unix(utc: &str) -> Option<i64> {
+    utc.parse::<jiff::Timestamp>()
+        .ok()
+        .map(jiff::Timestamp::as_second)
 }
 
 /// Unix seconds → `%Y-%m-%dT%H:%M:%SZ`, the same shape [`EmailSummary::date`]
@@ -1113,6 +1172,7 @@ pub fn summarize(email: EmailFull, snippet_len: usize) -> EmailSummary {
     // so callers can still detect broadcast mails at a glance.
     let to_count = email.to.len();
     let cc_count = email.cc.len();
+    let bcc_count = email.bcc.len();
     let mut to = email.to;
     to.truncate(SUMMARY_TO_PREVIEW);
 
@@ -1128,6 +1188,7 @@ pub fn summarize(email: EmailFull, snippet_len: usize) -> EmailSummary {
         to,
         to_count,
         cc_count,
+        bcc_count,
         subject: email.subject,
         date: email.date,
         date_original: email.date_original,
@@ -1215,6 +1276,7 @@ mod tests {
             }],
             to_count: 1,
             cc_count: 3,
+            bcc_count: 0,
             subject: "Quarterly report".into(),
             date: Some("2026-07-28T10:00:00Z".into()),
             date_original: None,
@@ -1264,6 +1326,74 @@ mod tests {
         let full = serde_json::to_value(summary_fixture()).unwrap();
         let (a, b) = (compact.to_string().len(), full.to_string().len());
         assert!(a * 3 < b, "compact {a} should be far below full {b}");
+    }
+
+    /// The blind copies of the user's own drafts and sent emails are
+    /// readable: listed in full by `get_email`, counted in a row. A message
+    /// without them keeps the shape the texts were measured with.
+    #[test]
+    fn blind_copies_are_read_where_a_message_names_them() {
+        let raw = b"From: me@example.com\r\nTo: kunde@example.com\r\n\
+            Bcc: Marco <marco@example.com>, jannis@example.com\r\n\
+            Subject: Angebot\r\nMessage-ID: <d1@example.com>\r\n\r\nText\r\n";
+        let email = parse_email(7, "Drafts", raw, vec![]);
+        let addresses: Vec<&str> = email.bcc.iter().map(|a| a.address.as_str()).collect();
+        assert_eq!(addresses, ["marco@example.com", "jannis@example.com"]);
+        assert_eq!(email.bcc[0].name.as_deref(), Some("Marco"));
+        let shown = serde_json::to_value(&email).unwrap();
+        let keys: Vec<&String> = shown.as_object().unwrap().keys().collect();
+        let after = |key: &str| keys.iter().position(|k| *k == key).unwrap();
+        assert_eq!(after("bcc"), after("cc") + 1, "{keys:?}");
+
+        let row = summarize(email, SNIPPET_LEN);
+        assert_eq!(row.bcc_count, 2);
+        assert_eq!(serde_json::to_value(&row).unwrap()["bcc_count"], 2);
+        assert_eq!(row.compact()["bcc_count"], 2);
+
+        let plain = parse_email(
+            8,
+            "INBOX",
+            b"From: a@example.com\r\nTo: me@example.com\r\nSubject: x\r\n\r\ny\r\n",
+            vec![],
+        );
+        assert!(serde_json::to_value(&plain).unwrap().get("bcc").is_none());
+        let row = summarize(plain, SNIPPET_LEN);
+        assert!(
+            serde_json::to_value(&row)
+                .unwrap()
+                .get("bcc_count")
+                .is_none()
+        );
+        assert!(row.compact().get("bcc_count").is_none());
+    }
+
+    /// A draft is found again by its Message-ID once a mail program has
+    /// saved it under a new UID, so the compact draft row carries it, next
+    /// to the UID.
+    #[test]
+    fn the_compact_draft_row_carries_the_message_id_after_the_uid() {
+        let row = summary_fixture().compact_with_message_id();
+        let keys: Vec<&String> = row.as_object().unwrap().keys().collect();
+        assert_eq!(keys[..3], ["folder", "uid", "message_id"], "{keys:?}");
+        assert_eq!(row["message_id"], "<a@b>");
+        let without = EmailSummary {
+            message_id: None,
+            ..summary_fixture()
+        };
+        assert_eq!(without.compact_with_message_id(), without.compact());
+    }
+
+    /// The Date of a header block, as the instant a row's `date` shows.
+    #[test]
+    fn header_date_reads_the_instant_of_the_date_header() {
+        assert_eq!(
+            header_date_unix(b"Date: Mon, 07 Dec 2026 17:20:00 +0100\r\n\r\n"),
+            utc_iso_unix("2026-12-07T16:20:00Z")
+        );
+        assert!(utc_iso_unix("2026-12-07T16:20:00Z").is_some());
+        assert_eq!(header_date_unix(b"Subject: no date\r\n\r\n"), None);
+        assert_eq!(header_date_unix(b"\r\n"), None);
+        assert_eq!(utc_iso_unix("Mon, 07 Dec"), None);
     }
 
     /// Absent rather than null, matching the full shape: a caller testing for

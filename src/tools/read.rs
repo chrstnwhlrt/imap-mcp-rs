@@ -197,6 +197,12 @@ pub struct SearchEmailsRequest {
     pub offset: Option<u32>,
     #[schemars(description = "true: shorter rows without the start of the text, for long lists.")]
     pub compact: Option<bool>,
+    /// The handle that outlives the UID: Outlook saves every draft it
+    /// opens anew, under a new UID and the same Message-ID.
+    #[schemars(
+        description = "An email's message_id, as rows show it: finds the email again, also a draft that the mail program saved under a new uid."
+    )]
+    pub message_id: Option<String>,
     #[schemars(description = "The account to search; leave it out to search all accounts.")]
     pub account: Option<String>,
     /// `is_read: false` in the spelling of `list_emails`. Left out of the
@@ -354,6 +360,22 @@ fn cap_threads(mut grouped: Vec<EmailSummary>, limit: u32) -> (Vec<EmailSummary>
         return (grouped, Some(before));
     }
     (grouped, None)
+}
+
+/// The rows of `list_drafts`: as [`summary_rows`], the compact ones with the
+/// `message_id`, by which a draft is found again once the mail program has
+/// saved it under a new UID (see [`EmailSummary::compact_with_message_id`]).
+fn draft_rows(drafts: &[EmailSummary], compact: bool) -> serde_json::Value {
+    if compact {
+        serde_json::Value::Array(
+            drafts
+                .iter()
+                .map(EmailSummary::compact_with_message_id)
+                .collect(),
+        )
+    } else {
+        summary_rows(drafts, false)
+    }
 }
 
 /// Render summary rows either in full or trimmed to what triage needs.
@@ -825,6 +847,12 @@ struct ClientFilter {
     /// When set, post-filter by attachment presence. IMAP SEARCH has no
     /// native "has attachment" operator, so this is always client-side.
     has_attachments: Option<bool>,
+    /// The SEARCH for a sent folder, where `since`/`before` mean when an
+    /// email was sent: SENTSINCE/SENTBEFORE, on its Date header, with the
+    /// exact cut there too (see [`PostFetchFilter::by_date_header`]). Set
+    /// only when the search has such a bound; not a filter, so outside
+    /// [`Self::is_empty`].
+    sent_criteria: Option<String>,
 }
 
 impl ClientFilter {
@@ -1244,16 +1272,28 @@ fn build_search_criteria(
             );
         }
     }
+    if let Some(criterion) = req
+        .message_id
+        .as_deref()
+        .and_then(crate::imap_client::message_id_criterion)
+    {
+        parts.push(criterion);
+    }
     let tz = jiff::tz::TimeZone::system();
+    // Where the date criteria stand in `parts`, and their keyword in a sent
+    // folder (see `ClientFilter::sent_criteria`).
+    let mut dated: Vec<(usize, String)> = Vec::new();
     if let Some(since) = &req.since {
         let bound =
             parse_time_bound(since, true, &tz).map_err(|e| format!("Invalid 'since' date: {e}"))?;
+        dated.push((parts.len(), format!("SENTSINCE {}", bound.imap_date)));
         parts.push(format!("SINCE {}", bound.imap_date));
         filter.post.internal_since_unix = bound.unix;
     }
     if let Some(before) = &req.before {
         let bound = parse_time_bound(before, false, &tz)
             .map_err(|e| format!("Invalid 'before' date: {e}"))?;
+        dated.push((parts.len(), format!("SENTBEFORE {}", bound.imap_date)));
         parts.push(format!("BEFORE {}", bound.imap_date));
         filter.post.internal_before_unix = bound.unix;
     }
@@ -1327,12 +1367,21 @@ fn build_search_criteria(
 
     // Prepend `CHARSET UTF-8` only when something non-ASCII actually went to
     // the server (i.e. on Unicode-capable servers).
-    let criteria = if parts.iter().any(|p| !p.is_ascii()) {
-        format!("CHARSET UTF-8 {}", parts.join(" "))
-    } else {
-        parts.join(" ")
+    let joined = |parts: &[String]| {
+        if parts.iter().any(|p| !p.is_ascii()) {
+            format!("CHARSET UTF-8 {}", parts.join(" "))
+        } else {
+            parts.join(" ")
+        }
     };
-    Ok((criteria, filter))
+    if !dated.is_empty() {
+        let mut sent = parts.clone();
+        for (at, criterion) in dated {
+            sent[at] = criterion;
+        }
+        filter.sent_criteria = Some(joined(&sent));
+    }
+    Ok((joined(&parts), filter))
 }
 
 pub async fn search_emails(server: &ImapMcpServer, req: SearchEmailsRequest) -> ToolResult {
@@ -1521,7 +1570,7 @@ impl Search<'_> {
         let searched = search_folders(
             &mut client,
             &folders,
-            criteria,
+            (criteria, filter.sent_criteria.as_deref()),
             self.fetch_limit,
             self.offset,
             &filter.post,
@@ -1737,7 +1786,7 @@ async fn newest_inbox_rows(
 async fn search_folders(
     client: &mut crate::imap_client::ImapClient,
     folders: &[String],
-    criteria: &str,
+    (criteria, sent_criteria): (&str, Option<&str>),
     fetch_limit: u32,
     offset: u32,
     post: &PostFetchFilter,
@@ -1746,7 +1795,13 @@ async fn search_folders(
     let mut server_matched: u32 = 0;
     let mut searched_any = false;
     let mut refusal: Option<String> = None;
+    // A sent folder takes its date bounds as when an email was sent (see
+    // `ClientFilter::sent_criteria`); every other folder as when it came.
+    let by_date_header = post.by_date_header();
     for folder in folders {
+        let (criteria, post) = sent_criteria
+            .filter(|_| crate::imap_client::detect_folder_role(folder) == Some("sent"))
+            .map_or((criteria, post), |sent| (sent, &by_date_header));
         match client
             .search_emails(folder, criteria, fetch_limit, offset, post)
             .await
@@ -2188,7 +2243,7 @@ pub async fn list_drafts(server: &ImapMcpServer, req: ListDraftsRequest) -> Tool
         if limit_capped {
             payload.insert("limit_capped".into(), true.into());
         }
-        payload.insert("drafts".into(), summary_rows(&emails, compact));
+        payload.insert("drafts".into(), draft_rows(&emails, compact));
         return to_text(&payload);
     }
     if done.is_empty() {
@@ -2217,7 +2272,7 @@ pub async fn list_drafts(server: &ImapMcpServer, req: ListDraftsRequest) -> Tool
     if limit_capped {
         payload.insert("limit_capped".into(), true.into());
     }
-    payload.insert("drafts".into(), summary_rows(&rows, compact));
+    payload.insert("drafts".into(), draft_rows(&rows, compact));
     to_text(&payload)
 }
 
@@ -2302,6 +2357,7 @@ mod tests {
             to: vec![],
             to_count: 0,
             cc_count: 0,
+            bcc_count: 0,
             subject: format!("s{uid}"),
             date: None,
             date_original: None,
@@ -2551,6 +2607,7 @@ mod tests {
         SearchEmailsRequest {
             account: None,
             compact: None,
+            message_id: None,
             offset: None,
             folder: None,
             text: None,
@@ -2578,6 +2635,80 @@ mod tests {
 
     fn build(req: &SearchEmailsRequest, unicode: bool) -> (String, ClientFilter) {
         build_search_criteria(req, unicode).unwrap()
+    }
+
+    /// In a sent folder `since` and `before` mean when an email was sent:
+    /// the same search with SENTSINCE and SENTBEFORE in place of SINCE and
+    /// BEFORE, everything else as it stands. Without a date there is
+    /// nothing to change.
+    #[test]
+    fn a_sent_folder_searches_by_when_an_email_was_sent() {
+        let req = SearchEmailsRequest {
+            from: Some("Kunde".into()),
+            since: Some("2026-12-07".into()),
+            before: Some("2026-12-09".into()),
+            is_read: Some(false),
+            ..empty_req()
+        };
+        let (criteria, filter) = build(&req, true);
+        assert_eq!(
+            criteria,
+            "FROM \"Kunde\" SINCE 7-Dec-2026 BEFORE 9-Dec-2026 UNSEEN"
+        );
+        assert_eq!(
+            filter.sent_criteria.as_deref(),
+            Some("FROM \"Kunde\" SENTSINCE 7-Dec-2026 SENTBEFORE 9-Dec-2026 UNSEEN")
+        );
+        // A time of day widens the server's day and leaves the exact cut to
+        // the client, the same in both.
+        let req = SearchEmailsRequest {
+            since: Some("2026-12-07T16:30".into()),
+            ..empty_req()
+        };
+        let (criteria, filter) = build(&req, true);
+        let sent = filter.sent_criteria.expect("a date bound");
+        assert_eq!(sent, criteria.replace("SINCE", "SENTSINCE"));
+        assert!(filter.post.internal_since_unix.is_some());
+        let (_, filter) = build(
+            &SearchEmailsRequest {
+                from: Some("Kunde".into()),
+                ..empty_req()
+            },
+            true,
+        );
+        assert!(filter.sent_criteria.is_none());
+    }
+
+    /// A draft is found by its Message-ID, given with or without the angle
+    /// brackets a row shows; one with nothing in it is no criterion, since
+    /// an empty HEADER search would match every message.
+    #[test]
+    fn a_message_id_searches_the_header() {
+        for given in ["<d1@example.com>", "d1@example.com", " <d1@example.com> "] {
+            let (criteria, _) = build(
+                &SearchEmailsRequest {
+                    message_id: Some(given.into()),
+                    ..empty_req()
+                },
+                false,
+            );
+            assert_eq!(criteria, "HEADER Message-ID \"d1@example.com\"", "{given}");
+        }
+        for nothing in ["", "<>", " < > "] {
+            let err = build_search_criteria(
+                &SearchEmailsRequest {
+                    message_id: Some(nothing.into()),
+                    ..empty_req()
+                },
+                false,
+            )
+            .err()
+            .unwrap();
+            assert!(
+                err.contains("At least one search criterion"),
+                "{nothing}: {err}"
+            );
+        }
     }
 
     /// A search word that names an account is found in any criterion and
@@ -2628,6 +2759,7 @@ mod tests {
             to: vec![],
             to_count: 0,
             cc_count: 0,
+            bcc_count: 0,
             subject: subject.to_string(),
             date: None,
             date_original: None,
