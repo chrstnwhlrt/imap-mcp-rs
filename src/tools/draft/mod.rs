@@ -454,8 +454,8 @@ const SAVED_AS_DRAFT: &str = "as a draft in Drafts; nothing was sent, the user s
 /// revising a draft sends the new text and `replaces_uid`, not the
 /// addresses and the subject again: Gemma failed twice on the missing
 /// `to` and `subject` before its third call carried them. The blind copies
-/// come along the same way: on 07.12.2026 the user set them on a dozen
-/// replies by hand, and one reply went out without them.
+/// come along the same way: on 07.12.2026 the user set them on 18 replies
+/// by hand, and one reply went out without them.
 struct Revision {
     to: Vec<String>,
     cc: Vec<String>,
@@ -506,10 +506,18 @@ async fn replaced(
     client_arc: &Arc<Mutex<ImapClient>>,
     replaces_uid: Option<u32>,
 ) -> Result<Option<Revision>, String> {
-    match replaces_uid {
+    match replacing(replaces_uid) {
         Some(uid) => Revision::of(client_arc, uid).await.map(Some),
         None => Ok(None),
     }
+}
+
+/// The draft a call means to replace: `replaces_uid`, with 0 counting as
+/// none. UIDs start at 1, and a model fills an optional number with 0
+/// rather than leaving it out: read as a UID, the 0 stopped a new draft
+/// from being saved at all.
+fn replacing(given: Option<u32>) -> Option<u32> {
+    given.filter(|uid| *uid != 0)
 }
 
 /// The addressing of a draft as a call gives it.
@@ -859,7 +867,7 @@ async fn save_and_finish(
             .map_err(|e| client.check_error(e))
     };
     match saved {
-        Ok(new_uid) => finish_draft(client_arc, new_uid, replaces_uid, response).await,
+        Ok(new_uid) => finish_draft(client_arc, new_uid, replacing(replaces_uid), response).await,
         Err(e) => Err(error_json(&format!("Failed to save draft: {e}"))),
     }
 }
@@ -1992,6 +2000,24 @@ mod tests {
             (Some(list(&["a@example.com"])), Vec::new())
         );
         assert_eq!(kept_bcc(None, None), (None, Vec::new()));
+    }
+
+    /// A 0 is no UID: a model fills an optional number with it, and the
+    /// draft must be saved as a new one rather than refused as the revision
+    /// of a draft that cannot exist. Seen without any IMAP traffic, the
+    /// account here has no server.
+    #[tokio::test]
+    async fn a_replaces_uid_of_zero_counts_as_none() {
+        assert_eq!(replacing(Some(0)), None);
+        assert_eq!(replacing(Some(7)), Some(7));
+        assert_eq!(replacing(None), None);
+        let config: crate::config::ServerConfig = toml::from_str(
+            "[[accounts]]\nname = \"A\"\nhost = \"127.0.0.1\"\nport = 1\nusername = \"u@h\"\n\
+             password = \"p\"\n",
+        )
+        .unwrap();
+        let client = Arc::new(Mutex::new(ImapClient::new(config.accounts[0].clone())));
+        assert!(replaced(&client, Some(0)).await.unwrap().is_none());
     }
 
     #[test]

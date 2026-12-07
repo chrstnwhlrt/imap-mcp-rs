@@ -564,6 +564,17 @@ ok(
     and call("list_drafts", {"limit": 1}).get("total") == drafts_before,
     str(stale),
 )
+# A 0 is no uid: a model fills an optional number with it. The draft is
+# saved as a new one, as without replaces_uid.
+zero = call(
+    "draft_email",
+    {"to": ["bob@example.com"], "subject": "E2E zero", "body": "x", "replaces_uid": 0},
+)
+ok(
+    "draft_email with replaces_uid 0: a new draft, as without it",
+    isinstance(zero.get("uid"), int) and "error" not in zero and "replace_warning" not in zero,
+    str(zero)[:300],
+)
 by_id = call("search_emails", {"message_id": r_bcc3["message_id"]})
 ok(
     "search_emails: message_id finds the draft",
@@ -589,7 +600,7 @@ ok(
 # --- 13 delete_draft (real + stale) ---
 written = [
     d1["uid"], r1["uid"], f1["uid"], f_att["uid"], pic["uid"], reply_pic["uid"], named["uid"],
-    cc_kept["uid"], r_bcc3["uid"], f_bcc["uid"],
+    cc_kept["uid"], r_bcc3["uid"], f_bcc["uid"], zero["uid"],
 ]
 del1 = call("delete_draft", {"uids": written})
 ok(

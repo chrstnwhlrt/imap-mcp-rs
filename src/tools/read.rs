@@ -920,11 +920,13 @@ impl ClientFilter {
 /// SEARCH, plus the exact Unix second when the input carried a time of day.
 #[derive(Debug)]
 struct TimeBound {
-    /// IMAP-format date (`15-Aug-2026`) for SINCE/BEFORE — widened by one
-    /// day when a time is present, because those operators compare the
-    /// server's day-granular INTERNALDATE in the server's own timezone.
+    /// IMAP-format date (`15-Aug-2026`) for SINCE/BEFORE, in a sent folder
+    /// SENTSINCE/SENTBEFORE — widened by one day when a time is present,
+    /// because those operators compare a day: of INTERNALDATE in the
+    /// server's own timezone, of the Date header in the writer's.
     imap_date: String,
-    /// Exact bound in Unix seconds, applied client-side to INTERNALDATE.
+    /// Exact bound in Unix seconds, applied client-side to INTERNALDATE, in
+    /// a sent folder to the Date header.
     unix: Option<i64>,
 }
 
@@ -937,7 +939,9 @@ struct TimeBound {
 /// "new since 12:20" needed *all* unread mail plus hand-filtering — and a
 /// capped page of the newest N rows dropped anything beyond the cap with no
 /// signal at all. The exact cut runs against INTERNALDATE (arrival time),
-/// deliberately not the sender-controlled `Date` header.
+/// deliberately not the sender-controlled `Date` header; in a sent folder
+/// against that header, which the user's own mail program wrote (see
+/// [`PostFetchFilter::by_date_header`]).
 fn parse_time_bound(
     raw: &str,
     widen_earlier: bool,

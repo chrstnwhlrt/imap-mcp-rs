@@ -57,8 +57,9 @@ parameters alone.
   saved.** Until now the new version was saved and a warning said that the
   old one was gone, so with a draft Outlook had saved anew there were two.
   The error says that a mail program may have saved the draft under a new
-  UID and where to find it. A revision reads only the headers of the draft
-  it replaces, not its attachments.
+  UID and where to find it. A `replaces_uid` of 0, which no UID is, counts
+  as none, since a model fills an optional number with it. A revision reads
+  only the headers of the draft it replaces, not its attachments.
 - The Gemma kit builds its copy of Otomo's configuration with Otomo's
   `scripts/config_copy.py`, as otomo's own measurements do. Since 25
   November the configuration lives in `~/.config/otomo/` with an identity
@@ -75,7 +76,7 @@ three new parameters. A parameter was refused once. Revising a draft,
 Gemma passed `folder` to `draft_email`, called again without it in the
 same turn and got the request right.
 
-407 unit tests, 25 GreenMail integration tests and 93 checks in the MCP
+408 unit tests, 25 GreenMail integration tests and 94 checks in the MCP
 end-to-end script.
 
 ## 3.2.9

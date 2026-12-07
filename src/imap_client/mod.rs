@@ -497,7 +497,8 @@ impl PostFetchFilter {
 
     /// Whether any sub-day time bound is present — the part the server's
     /// day-granular SINCE/BEFORE cannot express, resolved on a lightweight
-    /// `(UID INTERNALDATE)` round before counting and paging.
+    /// `(UID INTERNALDATE)` round (in a sent folder with the Date header)
+    /// before counting and paging.
     const fn has_time_bounds(&self) -> bool {
         self.internal_since_unix.is_some() || self.internal_before_unix.is_some()
     }
@@ -1742,11 +1743,11 @@ impl ImapClient {
     ///
     /// `post_filter` carries what the server could not take. Its sub-day
     /// time bounds are resolved on a lightweight `(UID INTERNALDATE)` round
-    /// BEFORE counting and paging, so `matched` and `offset` operate on
-    /// rows a caller can actually get. Its full-text criteria (Outlook
-    /// 365's broken `CHARSET UTF-8` SEARCH) need the fetched body and are
-    /// applied per fetched message, so for those `matched` stays an upper
-    /// bound, exactly as documented.
+    /// (in a sent folder with the Date header) BEFORE counting and paging,
+    /// so `matched` and `offset` operate on rows a caller can actually get.
+    /// Its full-text criteria (Outlook 365's broken `CHARSET UTF-8` SEARCH)
+    /// need the fetched body and are applied per fetched message, so for
+    /// those `matched` stays an upper bound, exactly as documented.
     pub async fn search_emails(
         &mut self,
         folder: &str,
