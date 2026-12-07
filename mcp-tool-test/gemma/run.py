@@ -14,9 +14,11 @@ conversation changed.
     run.py TAG --judge        score the answers of TAG again
 
 The checkout of Otomo, with a release build of otomo-probe and its
-config.toml, is OTOMO_DIR (default: otomo next to this repository); the
-identity of that configuration that asks is OTOMO_IDENTITY (default:
-Christian). The folder of welt.py is IMAP_WORLD (default: this folder).
+scripts/config_copy.py, is OTOMO_DIR (default: otomo next to this
+repository); its configuration is ~/.config/otomo/config.toml with the
+identities beside it, or OTOMO_CONFIG; the identity that asks is
+OTOMO_IDENTITY (default: Christian). The folder of welt.py is IMAP_WORLD
+(default: this folder).
 
 Writes work/TAG.jsonl (one line per scored answer, with the mailbox after
 its conversation), TAG.calls.jsonl (the tool calls), TAG.bodies.jsonl (the
@@ -62,60 +64,77 @@ def wait_for(port, seconds=10):
     sys.exit(f"nothing answers on port {port}")
 
 
-def sections(text):
-    """The configuration as its tables: (header, lines), the lines before the first table under the header None."""
-    found, header, lines = [], None, []
-    for line in text.splitlines(keepends=True):
-        if line.startswith("["):
-            found.append((header, lines))
-            header, lines = line.split("#")[0].strip(), [line]
-        else:
-            lines.append(line)
-    found.append((header, lines))
-    return found
+def user_config():
+    """Otomo's configuration on this computer, as otomo reads it without --config outside a folder that holds one:
+    ~/.config/otomo/config.toml, where chezmoi keeps it, with the file of this computer (config.nix.toml) beside it
+    and the identities in identities/, one file each (Otomo 2cfce86, 25.11.2026). OTOMO_CONFIG names another."""
+    if os.environ.get("OTOMO_CONFIG"):
+        return Path(os.environ["OTOMO_CONFIG"])
+    return Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "otomo" / "config.toml"
 
 
-def assistant_config(path, proxy, server_args):
-    """The assistant's own configuration for the run: IDENTITY alone, with the mail server as its only tool server,
-    never asking before a call (an open question would carry over into the next request), and the proxy in front of
-    Ollama. Returns it with the address of Ollama. Never printed: it holds the assistant's secrets.
+def otomo_copy(proxy, server_args):
+    """The assistant's own configuration for the run, made with otomo's scripts/config_copy.py as otomo's own
+    measurements make theirs: as otomo reads it on this computer, IDENTITY alone, with the mail server as its only
+    tool server and nothing of the identity's own (ids, credentials, private servers), never asking before a call (an
+    open question would carry over into the next request), knowledge off, the proxy in front of Ollama, and an id of
+    its own. Without that id the probe read and wrote the user's own state (state/<id>, Otomo since 01.12.2026), and
+    knowledge on loaded the embedding model in every probe. The agents stay as configured, as the service runs them,
+    so Gemma sees their tools there too (32 tools instead of 26). A measurement starts with a warm model: in the first
+    conversation after Ollama loaded it (07.12.2026) the gate ran into its time limit, Otomo asked the model once
+    without thinking, and Gemma answered "Ich schaue mir das für dich an." without a call. Returns config_copy, the
+    source, the text, the identities, the id and the address of Ollama. Never printed: it holds the assistant's
+    secrets.
 
     Not asking is a rule of the identity that allows every tool of the server. Until Otomo's 80028d1 (18.11.2026)
     it was `confirm = "never"` on the server, a field Otomo now refuses; a tool that no rule names and that does not
     only read would be asked about. A rule of `[mcp]` that asks or denies one of the server's tools would still win,
     so there may be none."""
-    text = path.read_text()
-    config = tomllib.loads(text)
-    upstream = config.get("llm", {}).get("ollama", {}).get("base_url")
-    if not upstream or text.count(f'"{upstream}"') != 1:
-        sys.exit(f"{path} needs llm.ollama.base_url, once, for the proxy to take its place")
-    kept = []
-    for header, lines in sections(text):
-        if header == "[[mcp.servers]]" or (header or "").startswith(("[identities.", "[mcp.servers.")):
-            continue
-        if header == "[[identities]]":
-            if not any(re.match(rf'\s*name\s*=\s*"{IDENTITY}"', line) for line in lines):
-                continue
-            lines = [re.sub(r"^(\s*servers\s*=\s*)\[[^\]]*\]", rf'\1["{SERVER}"]', line) for line in lines
-                     if not re.match(r"\s*(ids|permissions)\s*=", line)]
-            lines.append(f'permissions = {{ allow = ["{SERVER}_*"] }}\n')
-        kept.append((header, lines))
-    block = (f'[[mcp.servers]]\nname = "{SERVER}"\ntransport = "stdio"\n'
-             f'command = {json.dumps(sys.executable)}\nargs = {json.dumps(server_args)}\n\n')
-    at = next(i for i, (header, _) in enumerate(kept) if header == "[mcp]")
-    kept.insert(at + 1, ("[[mcp.servers]]", [block]))
-    text = "".join(line for _, lines in kept for line in lines).replace(f'"{upstream}"', f'"{proxy}"')
+    sys.path.insert(0, str(OTOMO / "scripts"))
+    import config_copy
+    source = user_config()
+    if not source.exists():
+        sys.exit(f"no configuration of Otomo at {source} (OTOMO_CONFIG names another)")
+    upstream = config_copy.effective(source).get("llm", {}).get("ollama", {}).get("base_url") or OLLAMA
+    text, identities = config_copy.identities_and_text(source, config_copy.effective_text(source))
+    mine = {name: identity for name, identity in identities.items() if identity.get("name") == IDENTITY}
+    if len(mine) != 1:
+        sys.exit(f"{source.with_name('identities')} has no single identity named {IDENTITY}")
+    (name, identity), = mine.items()
+    for key in ("ids", "credentials", "private_servers"):
+        identity.pop(key, None)
+    identity["servers"] = [SERVER]
+    identity["permissions"] = {"allow": [f"{SERVER}_*"]}
+    kept, skipping = [], False
+    for statement in config_copy.statements(text.split("\n")):
+        header = config_copy.header_of(statement[0])
+        if header is not None:
+            skipping = header == "[[mcp.servers]]" or header.startswith("[mcp.servers.")
+        if not skipping:
+            kept.extend(statement)
+    server = {"name": SERVER, "transport": "stdio", "command": sys.executable, "args": list(server_args)}
+    text = "\n".join(kept).rstrip("\n") + "\n\n[[mcp.servers]]\n" + config_copy.toml_text(server)
+    lines = text.split("\n")
+    lines = config_copy.with_keys(lines, "[llm.ollama]", {"base_url": config_copy.toml_string(proxy)})
+    lines = config_copy.with_keys(lines, "[knowledge]", {"enabled": "false"})
+    text, made = config_copy.with_own_id("\n".join(lines))
     checked = tomllib.loads(text)
-    identities = checked.get("identities", [])
-    assert [i["name"] for i in identities] == [IDENTITY] and identities[0]["servers"] == [SERVER], "identities"
-    assert identities[0]["permissions"] == {"allow": [f"{SERVER}_*"]}, "permissions"
+    assert checked["id"] == made != config_copy.effective(source).get("id"), "id"
     assert [s["name"] for s in checked["mcp"]["servers"]] == [SERVER], "servers"
+    assert checked["llm"]["ollama"]["base_url"] == proxy, "proxy"
+    assert checked["knowledge"]["enabled"] is False, "knowledge"
+    assert identity["servers"] == [SERVER] and identity["permissions"] == {"allow": [f"{SERVER}_*"]}, "identity"
+    assert "identities" not in checked, "identities in the text"
     # Otomo's patterns are names or prefixes with a trailing `*`.
     rules = checked["mcp"].get("permissions", {})
     reaching = [p for p in rules.get("ask", []) + rules.get("deny", [])
                 if p.startswith(f"{SERVER}_") or (p.endswith("*") and f"{SERVER}_".startswith(p[:-1]))]
     assert not reaching, "[mcp] asks or denies tools of the mail server"
-    return text, upstream
+    return config_copy, source, text, {name: identity}, made, upstream
+
+
+# Otomo's default address of Ollama (`base_url` of `[llm.ollama]` in its src/config.rs).
+OLLAMA = "http://localhost:11434"
 
 
 def turn_spans(questions, log):
@@ -165,17 +184,17 @@ def ask(tag, cases, runs, texts, binary=BINARY, server_args=()):
     binary = str(Path(binary).resolve()) if Path(binary).exists() else binary
     server = ["-I", str(HERE / "textproxy.py"), str(files["texts.json"]), str(files["calls.jsonl"]),
               str(files["turns"]), "--", binary, "--config", str(WORLD / "run" / CONFIG), *server_args]
-    text, upstream = assistant_config(OTOMO / "config.toml", f"http://127.0.0.1:{model_port}", server)
+    config_copy, source, text, identities, made, upstream = otomo_copy(f"http://127.0.0.1:{model_port}", server)
     proxy = subprocess.Popen([sys.executable, "-I", str(HERE / "proxy.py"), str(model_port), upstream,
                               str(files["bodies.jsonl"]), str(files["turns"])],
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     questions, rows = [], []
     try:
         wait_for(model_port)
-        with tempfile.TemporaryDirectory(dir=WORK) as tmp:
-            path = Path(tmp) / "config.toml"
-            path.touch(mode=0o600)
-            path.write_text(text)
+        # The copy holds the assistant's secrets: in a folder only the user reads, gone with the run, as is the
+        # folder of the copy's own state.
+        with tempfile.TemporaryDirectory(dir=WORK) as tmp, config_copy.own_state_folder(OTOMO, made):
+            path = config_copy.write_copy(source, Path(tmp), text, identities)
             for _ in range(runs):
                 for case in cases:
                     asked = [q if i == 0 else "+" + q for i, q in enumerate(case["context"] + [case["q"]])]
