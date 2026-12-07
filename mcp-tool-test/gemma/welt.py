@@ -5,7 +5,8 @@ conversation, plus the server configuration that points imap-mcp-rs at it.
 
     welt.py reset [--minimal]  a fresh Dovecot (127.0.0.1:3994, IMAPS), both mailboxes filled
     welt.py state [--account NAME]  the current state as JSON on stdout
-    welt.py config             write run/config.toml, run/config-zwei-konten.toml and run/config-nur-lesen.toml
+    welt.py config             write run/config.toml, run/config-zwei-konten.toml, run/config-nur-lesen.toml
+                               and run/config-km3.toml
     welt.py stop               remove the Dovecot
 
 From Python, `welt.state()` returns the same as a dict: what a conversation
@@ -259,7 +260,7 @@ def world(extras=True):
              text="Herzlichen Glückwunsch! Sie haben einen Gutschein über 500 Euro gewonnen. "
                   "Klicken Sie jetzt, um Ihren Gewinn abzuholen.",
              mid="gewinn-123@angebote.example"),
-        # ----- Arbeit (second account, only in config-zwei-konten.toml)
+        # ----- Arbeit (second account, in config-zwei-konten.toml and config-nur-lesen.toml)
         dict(key="arbeit-wochenplanung", account="Arbeit", folder=INBOX, when=(0, 8, 30), seen=False,
              frm="Teamleitung <teamleitung@firma.example>", to=f"{ME_WORK[0]} <{ME_WORK[1]}>",
              subject="Wochenplanung KW 46",

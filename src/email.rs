@@ -45,8 +45,9 @@ pub fn format_content_type(ct: Option<ContentType<'_>>) -> String {
 ///   - bidirectional override/isolate characters (U+202A..E, U+2066..9)
 ///     which can flip visual order to disguise filenames like
 ///     `invoice<RLO>gpj.exe` (renders as "invoiceexe.jpg")
-///   - soft hyphen (U+00AD) and zero-width chars (U+200B..D, LRM/RLM and
-///     the Arabic letter mark U+061C) —
+///   - soft hyphen (U+00AD) and zero-width chars (U+200B..D, LRM/RLM, the
+///     word joiner and invisible operators U+2060..4, and the Arabic letter
+///     mark U+061C) —
 ///     invisible-but-present chars that can hide content ("inv\u{200B}oice.exe"
 ///     renders as "invoice.exe" in most UIs) or break substring-equality
 ///     checks if one caller strips them and another doesn't.
@@ -167,7 +168,8 @@ pub struct EmailSummary {
     /// INTERNALDATE leaves it absent), so a row whose `date` (the sender's
     /// header) sits outside the requested window is explainable in place.
     /// Never set otherwise: without the filter it is near-redundant noise
-    /// next to `date`.
+    /// next to `date`. Absent in a sent folder too, where the bounds cut at
+    /// the Date header, which `date` shows itself.
     #[serde(
         serialize_with = "serialize_shown",
         skip_serializing_if = "Option::is_none"
@@ -1334,12 +1336,12 @@ mod tests {
     #[test]
     fn blind_copies_are_read_where_a_message_names_them() {
         let raw = b"From: me@example.com\r\nTo: kunde@example.com\r\n\
-            Bcc: Marco <marco@example.com>, jannis@example.com\r\n\
+            Bcc: Erin <erin@example.com>, frank@example.com\r\n\
             Subject: Angebot\r\nMessage-ID: <d1@example.com>\r\n\r\nText\r\n";
         let email = parse_email(7, "Drafts", raw, vec![]);
         let addresses: Vec<&str> = email.bcc.iter().map(|a| a.address.as_str()).collect();
-        assert_eq!(addresses, ["marco@example.com", "jannis@example.com"]);
-        assert_eq!(email.bcc[0].name.as_deref(), Some("Marco"));
+        assert_eq!(addresses, ["erin@example.com", "frank@example.com"]);
+        assert_eq!(email.bcc[0].name.as_deref(), Some("Erin"));
         let shown = serde_json::to_value(&email).unwrap();
         let keys: Vec<&String> = shown.as_object().unwrap().keys().collect();
         let after = |key: &str| keys.iter().position(|k| *k == key).unwrap();
@@ -1821,8 +1823,9 @@ mod tests {
         assert_eq!(sanitize_external_str("a\u{200E}b\u{200F}c"), "abc");
         // Soft hyphen
         assert_eq!(sanitize_external_str("inv\u{00AD}oice"), "invoice");
-        // Invisible operators
+        // Word joiner and an invisible operator
         assert_eq!(sanitize_external_str("a\u{2060}b"), "ab");
+        assert_eq!(sanitize_external_str("a\u{2062}b"), "ab");
         // Bidi isolates
         assert_eq!(sanitize_external_str("a\u{2066}b\u{2069}c"), "abc");
     }

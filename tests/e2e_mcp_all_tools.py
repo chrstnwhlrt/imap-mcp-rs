@@ -504,11 +504,11 @@ ok("draft_reply: the image its quote shows comes along", reply_names == ["shot.p
 r_bcc = call(
     "draft_reply",
     {"folder": "INBOX", "uid": uid0, "body": "Danke!",
-     "bcc": ["marco@example.com", "Jannis <jannis@example.com>"]},
+     "bcc": ["erin@example.com", "Frank <frank@example.com>"]},
 )
 ok(
     "draft_reply: bcc in the response",
-    r_bcc.get("bcc") == ["marco@example.com", "jannis@example.com"],
+    r_bcc.get("bcc") == ["erin@example.com", "frank@example.com"],
     str(r_bcc)[:300],
 )
 ok(
@@ -520,7 +520,7 @@ ok(
 r_bcc_mail = (call("get_email", {"folder": drafts_folder, "uid": r_bcc.get("uid", 0)}).get("email") or {})
 ok(
     "get_email: the draft's bcc",
-    [a["address"] for a in r_bcc_mail.get("bcc", [])] == ["marco@example.com", "jannis@example.com"],
+    [a["address"] for a in r_bcc_mail.get("bcc", [])] == ["erin@example.com", "frank@example.com"],
     str(r_bcc_mail.get("bcc")),
 )
 r_bcc2 = call(
@@ -529,27 +529,27 @@ r_bcc2 = call(
 )
 ok(
     "draft_reply revision: the bcc it leaves out is kept",
-    r_bcc2.get("bcc") == ["marco@example.com", "jannis@example.com"]
+    r_bcc2.get("bcc") == ["erin@example.com", "frank@example.com"]
     and r_bcc2.get("replaced_uid") == r_bcc["uid"]
     and "bcc_warning" not in r_bcc2,
     str(r_bcc2)[:300],
 )
 r_bcc3 = call(
     "draft_reply",
-    {"folder": "INBOX", "uid": uid0, "body": "Danke, nochmal!", "bcc": ["simon@example.com"],
+    {"folder": "INBOX", "uid": uid0, "body": "Danke, nochmal!", "bcc": ["grace@example.com"],
      "replaces_uid": r_bcc2["uid"]},
 )
 ok(
     "draft_reply revision: a bcc that leaves addresses out names them",
-    r_bcc3.get("bcc") == ["simon@example.com"]
-    and r_bcc3.get("bcc_warning", "").endswith("marco@example.com, jannis@example.com"),
+    r_bcc3.get("bcc") == ["grace@example.com"]
+    and r_bcc3.get("bcc_warning", "").endswith("erin@example.com, frank@example.com"),
     str(r_bcc3)[:400],
 )
 f_bcc = call(
     "draft_forward",
-    {"folder": "INBOX", "uid": uid0, "to": ["carol@example.com"], "bcc": ["marco@example.com"]},
+    {"folder": "INBOX", "uid": uid0, "to": ["carol@example.com"], "bcc": ["erin@example.com"]},
 )
-ok("draft_forward: bcc", f_bcc.get("bcc") == ["marco@example.com"], str(f_bcc)[:300])
+ok("draft_forward: bcc", f_bcc.get("bcc") == ["erin@example.com"], str(f_bcc)[:300])
 # A replaces_uid that names no draft (a mail program saved it anew under
 # another uid) is the error, before anything is saved.
 drafts_before = call("list_drafts", {"limit": 1}).get("total")

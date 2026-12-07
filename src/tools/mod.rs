@@ -677,7 +677,7 @@ impl ServerHandler for ImapMcpServer {
     /// copy without removing the original.
     ///
     /// A call with a parameter its tool does not have is refused before it
-    /// runs (see [`Self::unknown_parameters`]).
+    /// runs (see `ImapMcpServer::unknown_parameters`).
     async fn call_tool(
         &self,
         request: rmcp::model::CallToolRequestParams,

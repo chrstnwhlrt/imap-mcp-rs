@@ -75,9 +75,10 @@
           # Build
           package = self.packages.${system}.default;
 
-          # Clippy — exactly the CI gate (all targets, pedantic + nursery,
-          # warnings denied), so a green `nix flake check` means a green CI
-          # lint job. Overriding the args replaces crane's own
+          # Clippy with the arguments of the CI gate (all targets, pedantic +
+          # nursery, warnings denied). CI takes the newest stable, this check
+          # the stable that flake.lock pins, so a lint a newer clippy brings
+          # shows up in CI first. Overriding the args replaces crane's own
           # `--all-targets` default, hence it is spelled out here.
           clippy = s.craneLib.cargoClippy (s.commonArgs // {
             inherit (s) cargoArtifacts;

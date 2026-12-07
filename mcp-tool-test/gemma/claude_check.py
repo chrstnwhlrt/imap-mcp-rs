@@ -9,7 +9,7 @@ cut to local, --strict-mcp-config): a mail server of the user's own
 settings would reach a real mailbox. One request at a time, the world set
 back before each, the mailbox read after it; scored as run.py scores Gemma.
 
-    claude_check.py TAG [--texts FILE] [--set NAME] [--model M] [--only REGEX]
+    claude_check.py TAG [--texts FILE] [--set NAME] [--model M] [--only REGEX] [--binary PATH] [--config FILE]
 """
 import argparse
 import json

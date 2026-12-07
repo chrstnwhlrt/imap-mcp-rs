@@ -1391,7 +1391,10 @@ impl ImapClient {
         Ok(result)
     }
 
-    /// Get folder names with caching (IMAP LIST is called once per session).
+    /// Get folder names, from the session's cache once a LIST has filled it.
+    /// Callers that need what the server has now (`list_folders`,
+    /// [`Self::current_folder_names`], a name missing from the cache) clear
+    /// it first.
     pub async fn get_folder_names(&mut self) -> Result<Vec<String>> {
         retry_read!(self.get_folder_names_once())
     }
@@ -2117,13 +2120,17 @@ impl ImapClient {
                 "Source and target folder are the same (\"{folder}\") — there is nothing to move"
             );
         }
-        self.ensure_live().await?;
-        self.ensure_selected(folder).await?;
         // Checked before anything moves; the server's own refusal of the
         // move would only say "doesn't exist", without the names to pick from.
+        // And before the session is made sure of: a LIST that breaks the
+        // session marks it dead, which the next step then replaces. Checked
+        // after it, the move went on without a session and failed with "Not
+        // connected to IMAP server", which reads as not retryable.
         if let Some(names) = self.folder_list_without(target).await {
             return Err(unknown_folder_error(target, &names, self.may_delete()));
         }
+        self.ensure_live().await?;
+        self.ensure_selected(folder).await?;
         // Confirmation source for the response — see `existing_uids` for why
         // this is a SEARCH up front rather than the STORE acknowledgements.
         let existing = self.existing_uids(uids).await?;
@@ -2208,15 +2215,16 @@ impl ImapClient {
     /// right now, verified with a `UID SEARCH`.
     ///
     /// This is the confirmation source for destructive operations, replacing
-    /// the STORE acknowledgements: RFC 3501 only SHOULDs the untagged FETCH
-    /// response, and RFC 7162 explicitly allows omitting it when the STORE
-    /// changed nothing — e.g. `+FLAGS \Deleted` on a message another client
-    /// already flagged. An under-report on a move or delete invites the
-    /// caller to retry, and a retried move duplicates the message — the
-    /// exact outcome the surrounding error contexts warn against.
+    /// the STORE acknowledgements: RFC 3501 has the server send the untagged
+    /// FETCH response "normally", not always, and RFC 7162 explicitly allows
+    /// omitting it when the STORE changed nothing — e.g. `+FLAGS \Deleted` on
+    /// a message another client already flagged. An under-report on a move or
+    /// delete invites the caller to retry, and a retried move duplicates the
+    /// message — the exact outcome the surrounding error contexts warn against.
     /// Existence-before-action cannot under-report a processed message.
-    /// (`mark_flags` keeps its STORE-based reply: "actually updated" is its
-    /// documented meaning, and retrying a flag write is harmless.)
+    /// (`mark_flags` keeps its STORE-based reply: what the server
+    /// acknowledged is its documented meaning, and retrying a flag write is
+    /// harmless.)
     ///
     /// The result is intersected with the input — paranoia against a server
     /// echoing UIDs that were never asked about — and normalized.
@@ -2926,9 +2934,19 @@ fn safe_display_name(name: &str) -> Option<String> {
 /// The SEARCH key for the email whose Message-ID is `id`, given with or
 /// without its angle brackets; `None` when nothing of it is left, since
 /// `HEADER Message-ID ""` would match every message that has one.
+///
+/// The id goes as an astring like every other search term: quoted where it
+/// is ASCII, a literal where it is not, which a quoted string cannot carry
+/// (`build_search_criteria` then puts `CHARSET UTF-8` in front). A draft
+/// whose domain has an umlaut has such an id.
 pub fn message_id_criterion(id: &str) -> Option<String> {
-    let clean = util::clean_message_id(id.trim());
-    (!clean.trim().is_empty()).then(|| format!("HEADER Message-ID \"{clean}\""))
+    let bare: String = id
+        .trim()
+        .trim_matches(|c| c == '<' || c == '>')
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect();
+    (!bare.trim().is_empty()).then(|| format!("HEADER Message-ID {}", imap_astring(&bare)))
 }
 
 /// Classify a folder name against the well-known role lists. Returns a
@@ -3121,15 +3139,17 @@ fn uid_set_string(uids: &[u32]) -> String {
 /// The UIDs a `UID STORE` response actually acknowledged, intersected with
 /// the caller's input set and normalized (sorted, deduped).
 ///
-/// The server emits one FETCH response per UID whose flags it updated; UIDs
-/// passed in but absent from the folder (stale after UIDVALIDITY rotation /
-/// external expunge / typo) produce no response, and echoing them as
-/// "succeeded" would silently mislead the LLM. The intersection also stops
-/// a hostile or buggy server from inflating the result with UIDs we never
-/// asked about.
+/// The server answers with one FETCH response per message it reports:
+/// normally every message of the set (RFC 3501), an already flagged one
+/// included, though RFC 7162 lets it leave out those the STORE did not
+/// change. UIDs passed in but absent from the folder (stale after
+/// UIDVALIDITY rotation / external expunge / typo) produce no response, and
+/// echoing them as "succeeded" would silently mislead the LLM. The
+/// intersection also stops a hostile or buggy server from inflating the
+/// result with UIDs we never asked about.
 ///
-/// Used by `mark_flags` only: "actually updated" is that tool's documented
-/// meaning, and a retried flag write is harmless. The destructive
+/// Used by `mark_flags` only: what the server acknowledged is that tool's
+/// documented meaning, and a retried flag write is harmless. The destructive
 /// operations confirm via [`ImapClient::existing_uids`] instead — see there
 /// for why STORE acknowledgements can under-report a processed message.
 fn acknowledged_uids(fetches: &[Fetch], input: &[u32]) -> Vec<u32> {
@@ -4016,6 +4036,39 @@ mod tests {
             ["UID MOVE", "UID COPY", "UID STORE", "UID EXPUNGE"],
             "{commands:?}"
         );
+    }
+
+    /// The LIST that checks the target folder of a move can break the
+    /// session (here it stalls). The move then goes on over a fresh session;
+    /// it used to go on without one and fail with "Not connected to IMAP
+    /// server", marked as not retryable.
+    #[tokio::test]
+    async fn a_move_goes_on_after_the_folder_check_broke_the_session() {
+        let addr = fake_server(Arc::new(|tag, word, before| match word {
+            "LIST" if before == 0 => None,
+            "LIST" => Some(format!(
+                "* LIST () \"/\" \"INBOX\"\r\n* LIST () \"/\" \"Archiv\"\r\n{tag} OK LIST completed\r\n"
+            )),
+            "SELECT" => Some(format!(
+                "* 1 EXISTS\r\n* OK [UIDVALIDITY 1] ok\r\n{tag} OK [READ-WRITE] SELECT completed\r\n"
+            )),
+            "CAPABILITY" => Some(format!(
+                "* CAPABILITY IMAP4rev1 UIDPLUS MOVE\r\n{tag} OK CAPABILITY completed\r\n"
+            )),
+            "UID SEARCH" => Some(format!("* SEARCH 7\r\n{tag} OK SEARCH completed\r\n")),
+            _ => Some(format!("{tag} OK done\r\n")),
+        }))
+        .await;
+        let mut client = fake_client(addr).await;
+        let moved = tokio::time::timeout(
+            Duration::from_secs(10),
+            client.move_emails("INBOX", &[7], "Archiv"),
+        )
+        .await
+        .expect("no hang")
+        .expect("the move goes on over a fresh session");
+        assert_eq!(moved, vec![7]);
+        assert!(client.connection_state().connected);
     }
 
     /// A write step wraps the cause in what it means for the caller. A dead

@@ -921,9 +921,10 @@ impl ClientFilter {
 #[derive(Debug)]
 struct TimeBound {
     /// IMAP-format date (`15-Aug-2026`) for SINCE/BEFORE, in a sent folder
-    /// SENTSINCE/SENTBEFORE — widened by one day when a time is present,
-    /// because those operators compare a day: of INTERNALDATE in the
-    /// server's own timezone, of the Date header in the writer's.
+    /// SENTSINCE/SENTBEFORE — widened when a time is present (`since` by a
+    /// day, `before` by two), because those operators compare a day: of
+    /// INTERNALDATE in the server's own timezone, of the Date header in the
+    /// writer's.
     imap_date: String,
     /// Exact bound in Unix seconds, applied client-side to INTERNALDATE, in
     /// a sent folder to the Date header.
@@ -963,7 +964,7 @@ fn parse_time_bound(
     };
 
     // Split an explicit offset off the stem; `Z` means +00:00. A `-` only
-    // counts as an offset past the date part (index > 10). `get` instead of
+    // counts as an offset after the date part (byte 10 on). `get` instead of
     // slicing: byte 10 of an LLM-supplied string need not be a char
     // boundary (`"2026-08-1€"`), and slicing there would panic.
     let Some(tail) = raw.get(10..) else {
@@ -994,16 +995,22 @@ fn parse_time_bound(
             .timestamp(),
     };
 
-    // Widen the server-side day window by one day in the safe direction:
-    // SINCE/BEFORE compare the day of INTERNALDATE in the server's timezone,
-    // so the exact instant can fall on a neighbouring calendar day there.
-    // The precise cut happens client-side against the full timestamp.
+    // Widen the server-side day window in the safe direction. SINCE/BEFORE
+    // compare the day of INTERNALDATE in the server's timezone (SENTSINCE/
+    // SENTBEFORE the day of the Date header in the writer's), and in a zone
+    // between -12:00 and +14:00 that day is the UTC day or one beside it.
+    // SINCE keeps its own day, so a day earlier is enough. BEFORE leaves its
+    // day out, and the bound's own day can already be the UTC day after.
+    // `before` 00:30 at +01:00 is 23:30 UTC the day before, where BEFORE of
+    // the next UTC day dropped an email of 00:10. Hence two days. The
+    // precise cut happens client-side against the full timestamp.
     let utc_day = timestamp.to_zoned_datetime(jiff::tz::TimeZone::UTC).date();
     let widened = if widen_earlier {
-        utc_day.yesterday().map_err(|_| err("date out of range"))?
+        utc_day.yesterday()
     } else {
-        utc_day.tomorrow().map_err(|_| err("date out of range"))?
-    };
+        utc_day.tomorrow().and_then(jiff::civil::Date::tomorrow)
+    }
+    .map_err(|_| err("date out of range"))?;
     let iso_day = format!(
         "{:04}-{:02}-{:02}",
         widened.year(),
@@ -1163,8 +1170,10 @@ fn push_search_term(
 /// (server gets ASCII-only) so they can be applied after fetch — workaround for
 /// Outlook 365's broken `CHARSET UTF-8` SEARCH.
 ///
-/// Returns `Err` for user-facing validation failures (bad date, no criterion,
-/// non-ASCII-only criteria without a date scope on a non-Unicode server).
+/// Returns `Err` for user-facing validation failures: a bad date, no
+/// criterion, `is_read` contradicting `unread_only`, or only criteria matched
+/// client-side (`has_attachments`, non-ASCII terms on a non-Unicode server)
+/// without one the server can take.
 #[allow(clippy::too_many_lines)]
 fn build_search_criteria(
     req: &SearchEmailsRequest,
@@ -1370,7 +1379,8 @@ fn build_search_criteria(
     }
 
     // Prepend `CHARSET UTF-8` only when something non-ASCII actually went to
-    // the server (i.e. on Unicode-capable servers).
+    // the server: search terms do only on Unicode-capable servers, a
+    // `message_id` outside ASCII on every server.
     let joined = |parts: &[String]| {
         if parts.iter().any(|p| !p.is_ascii()) {
             format!("CHARSET UTF-8 {}", parts.join(" "))
@@ -2087,8 +2097,8 @@ pub async fn download_attachment(
             tokio::fs::set_permissions(&download_dir, std::fs::Permissions::from_mode(0o700)).await;
     }
 
-    // Strip path separators + NUL from the LLM-supplied filename before
-    // joining onto the download dir — a crafted attachment named
+    // Strip path separators + NUL from the sender-supplied attachment name
+    // before joining onto the download dir — a crafted attachment named
     // `"../../../etc/passwd"` would otherwise let `Path::join` traverse
     // outside our allowed tree. Empty / `.` / `..` collapse to "attachment".
     let fs_safe_name = filesystem_safe_filename(&attachment_name);
@@ -2698,6 +2708,19 @@ mod tests {
             );
             assert_eq!(criteria, "HEADER Message-ID \"d1@example.com\"", "{given}");
         }
+        // Outside ASCII the id goes as a literal, which a quoted string
+        // cannot carry, and the search names its charset.
+        let (criteria, _) = build(
+            &SearchEmailsRequest {
+                message_id: Some("<a@müller.de>".into()),
+                ..empty_req()
+            },
+            true,
+        );
+        assert_eq!(
+            criteria,
+            "CHARSET UTF-8 HEADER Message-ID {12+}\r\na@müller.de"
+        );
         for nothing in ["", "<>", " < > "] {
             let err = build_search_criteria(
                 &SearchEmailsRequest {
@@ -3051,15 +3074,56 @@ mod tests {
             .as_second();
         assert_eq!(b.unix, Some(expect));
 
-        // `before` widens a day LATER.
+        // `before` widens two days LATER: BEFORE leaves its own day out.
         let b = parse_time_bound("2026-08-15T12:20", false, &cest()).unwrap();
-        assert_eq!(b.imap_date, "16-Aug-2026");
+        assert_eq!(b.imap_date, "17-Aug-2026");
 
         // Explicit offsets and Z are honoured as given.
         let z = parse_time_bound("2026-08-15T10:20:00Z", true, &cest()).unwrap();
         assert_eq!(z.unix, Some(expect));
         let off = parse_time_bound("2026-08-15T12:20:00+02:00", true, &cest()).unwrap();
         assert_eq!(off.unix, Some(expect));
+    }
+
+    /// The server compares days: SINCE and BEFORE the day of INTERNALDATE in
+    /// its own zone, SENTSINCE and SENTBEFORE the day of the Date header in
+    /// the writer's. In any zone from -12:00 to +14:00 every email the exact
+    /// cut keeps has to lie inside the widened window: the bound's own
+    /// instant for `since`, the second before it for `before`. `before`
+    /// 00:30 at +01:00 is 23:30 UTC the day before. A BEFORE widened by one
+    /// day only dropped an email of 00:10 there.
+    #[test]
+    fn the_widened_window_holds_every_email_the_cut_keeps_in_any_zone() {
+        const MONTHS: [&str; 12] = [
+            "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+        ];
+        let day = |imap: &str| {
+            let mut parts = imap.split('-');
+            let (day, month, year) = (parts.next(), parts.next(), parts.next());
+            let month = MONTHS.iter().position(|m| Some(*m) == month).unwrap() + 1;
+            jiff::civil::date(
+                year.unwrap().parse().unwrap(),
+                i8::try_from(month).unwrap(),
+                day.unwrap().parse().unwrap(),
+            )
+        };
+        let reader = jiff::tz::TimeZone::fixed(jiff::tz::Offset::constant(1));
+        for raw in ["2026-12-08T00:30", "2026-12-08T23:30", "2026-08-15T12:20"] {
+            let since = parse_time_bound(raw, true, &reader).unwrap();
+            let before = parse_time_bound(raw, false, &reader).unwrap();
+            let bound = jiff::Timestamp::from_second(since.unix.unwrap()).unwrap();
+            let last_kept = bound - jiff::SignedDuration::from_secs(1);
+            for hours in -12..=14 {
+                let zone = jiff::tz::TimeZone::fixed(jiff::tz::Offset::constant(hours));
+                let first = bound.to_zoned_datetime(zone.clone()).date();
+                let last = last_kept.to_zoned_datetime(zone).date();
+                assert!(first >= day(&since.imap_date), "{raw}, since at {hours:+}");
+                assert!(last < day(&before.imap_date), "{raw}, before at {hours:+}");
+            }
+        }
+        // The case of the finding: SENTBEFORE 9-Dec, the email of 00:10 kept.
+        let b = parse_time_bound("2026-12-08T00:30", false, &reader).unwrap();
+        assert_eq!(b.imap_date, "9-Dec-2026");
     }
 
     #[test]

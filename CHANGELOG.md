@@ -67,6 +67,41 @@ parameters alone.
   own id. The copy has an id of its own, whose state folder goes with
   the run, so the probe never touches the assistant's real state.
 
+### Fixed
+
+- **`before` with a time of day lost emails from shortly after
+  midnight.** The server narrows by day and `BEFORE` leaves out the day
+  it names. `before` moved that day one past the UTC day of the bound,
+  but east of UTC the bound's own day can already be that day.
+  `before: 2026-12-08T00:30` in Berlin is 23:30 UTC on the 7th, so
+  `BEFORE 8-Dec-2026` dropped an email of 00:10 on the 8th. That held on
+  a server in Berlin time and in the sent folder, where `SENTBEFORE`
+  compares the day of the `Date` header. The server's window now reaches
+  two days past the bound and the exact cut is still made client-side.
+- **A move could fail when the check of its target folder broke the
+  session.** The server looks the target folder up before it moves
+  anything. Where that lookup found the connection dead, the move went on
+  without a session and failed with "Not connected to IMAP server",
+  marked as not retryable. The lookup now runs before the server makes
+  sure of its session, so the move goes on over a fresh one.
+- **Parts of the documentation were wrong.** It said that the flag tools
+  leave out an email already in the state asked for. IMAP servers normally
+  answer for every email of the call, so `succeeded` usually lists it.
+  Without UIDPLUS `delete_draft` refuses like a permanent delete unless
+  `allow_unsafe_expunge` is set. An argument a tool cannot read at all (a
+  `uid` that is not a number) comes back from the MCP layer as plain text
+  without `retryable`. `reauth --port` needs no second redirect URI, since
+  Entra ignores the port of a loopback address, and its error for an
+  unusable port no longer says otherwise. The list of what a
+  successful prompt injection can still do now names moving and deleting
+  emails too. Outgoing header values were said to lose the same characters
+  as the text a model reads. They lose control characters, line
+  separators, the BOM and tag characters, not bidi or zero-width ones.
+  The README, the sample configuration and `--help` name the
+  macOS directories next to the Linux ones: the configuration and the token
+  state in `~/Library/Application Support/imap-mcp-rs/`, downloads in
+  `~/Library/Caches/imap-mcp-rs`.
+
 Gemma 4 E4B measured both through Otomo in one window, three runs each,
 with Otomo's agents as configured. 3.3.0 got 92 of 99 requests of the
 catalogue right, as did 3.2.9. With two read-only accounts it got 36 of 42
@@ -76,8 +111,8 @@ three new parameters. A parameter was refused once. Revising a draft,
 Gemma passed `folder` to `draft_email`, called again without it in the
 same turn and got the request right.
 
-408 unit tests, 25 GreenMail integration tests and 94 checks in the MCP
-end-to-end script.
+413 unit tests (410 in the library, three in the binary), 25 GreenMail
+integration tests and 94 checks in the MCP end-to-end script.
 
 ## 3.2.9
 

@@ -1,11 +1,13 @@
 //! Draft composition: reply, forward, and fresh-compose.
 //!
 //! All three follow the same skeleton:
-//! 1. Resolve account + check `read_only`, then validate the caller's input
-//!    (size caps, recipients) — before any IMAP traffic.
-//! 2. (Reply / forward only) fetch the original — under a short mutex hold.
-//! 3. Read the attachments and build the plaintext + HTML bodies — pure CPU
-//!    work, mutex released.
+//! 1. Resolve account + check `read_only`, then validate what the call gives
+//!    (body and subject size, recipients) — before any IMAP traffic.
+//! 2. With `replaces_uid`, read the headers of the draft it replaces (see
+//!    `Revision`); for a reply or forward, fetch the original. Each under a
+//!    short mutex hold.
+//! 3. Read the attachments and build the plaintext + HTML bodies, the
+//!    account's mutex released.
 //! 4. APPEND to the account's Drafts folder.
 //!
 //! Sanitization runs at the boundary between untrusted input (parsed mail
@@ -1001,6 +1003,18 @@ pub async fn draft_email(server: &ImapMcpServer, req: DraftEmailRequest) -> Tool
     if let Err(e) = check_given(&[req.to.as_deref(), req.cc.as_deref(), req.bcc.as_deref()]) {
         return Err(error_json(&e));
     }
+    let subject_cap = || {
+        error_json(&format!(
+            "Draft subject exceeds {MAX_SUBJECT_BYTES}-byte cap"
+        ))
+    };
+    if req
+        .subject
+        .as_ref()
+        .is_some_and(|s| s.len() > MAX_SUBJECT_BYTES)
+    {
+        return Err(subject_cap());
+    }
     let fields = DraftFields {
         to: req.to,
         cc: req.cc,
@@ -1010,11 +1024,10 @@ pub async fn draft_email(server: &ImapMcpServer, req: DraftEmailRequest) -> Tool
     };
     let old = replaced(&client_arc, req.replaces_uid).await?;
     let (fields, bcc_dropped) = completed(fields, old)?;
+    // Again for the subject a revision takes from the draft it replaces.
     let subject = fields.subject.unwrap_or_default();
     if subject.len() > MAX_SUBJECT_BYTES {
-        return Err(error_json(&format!(
-            "Draft subject exceeds {MAX_SUBJECT_BYTES}-byte cap"
-        )));
+        return Err(subject_cap());
     }
     let (to, cc, bcc) = match (
         required_recipients(fields.to.as_deref().unwrap_or_default()),
@@ -1984,16 +1997,16 @@ mod tests {
     /// leaves out of the old one, compared by address alone.
     #[test]
     fn a_revision_keeps_the_blind_copies_it_leaves_out() {
-        let old = list(&["Marco <marco@example.com>", "jannis@example.com"]);
+        let old = list(&["Erin <erin@example.com>", "frank@example.com"]);
         assert_eq!(
             kept_bcc(None, Some(old.as_slice())),
             (Some(old.clone()), Vec::new())
         );
-        let (bcc, dropped) = kept_bcc(Some(list(&["MARCO@example.com"])), Some(old.as_slice()));
-        assert_eq!(bcc, Some(list(&["MARCO@example.com"])));
-        assert_eq!(dropped, ["jannis@example.com"]);
+        let (bcc, dropped) = kept_bcc(Some(list(&["ERIN@example.com"])), Some(old.as_slice()));
+        assert_eq!(bcc, Some(list(&["ERIN@example.com"])));
+        assert_eq!(dropped, ["frank@example.com"]);
         let (_, dropped) = kept_bcc(Some(Vec::new()), Some(old.as_slice()));
-        assert_eq!(dropped, ["marco@example.com", "jannis@example.com"]);
+        assert_eq!(dropped, ["erin@example.com", "frank@example.com"]);
         // A new draft keeps what it gives, and drops nothing.
         assert_eq!(
             kept_bcc(Some(list(&["a@example.com"])), None),
@@ -2027,12 +2040,12 @@ mod tests {
         assert!(response.get("bcc_warning").is_none());
         bcc_warning(
             &mut response,
-            &list(&["marco@example.com", "jannis@example.com"]),
+            &list(&["erin@example.com", "frank@example.com"]),
         );
         assert_eq!(
             response["bcc_warning"],
             "The replaced draft also had these addresses in bcc, which this version does not: \
-             marco@example.com, jannis@example.com"
+             erin@example.com, frank@example.com"
         );
     }
 
@@ -2051,24 +2064,24 @@ mod tests {
         let old = || Revision {
             to: list(&["Bob <bob@example.com>"]),
             cc: list(&["carol@example.com"]),
-            bcc: list(&["marco@example.com"]),
+            bcc: list(&["erin@example.com"]),
             subject: "Angebot".into(),
         };
         let (fields, dropped) = completed(given(None, None), Some(old())).unwrap();
         assert_eq!(fields.to, Some(list(&["Bob <bob@example.com>"])));
         assert_eq!(fields.cc, Some(list(&["carol@example.com"])));
-        assert_eq!(fields.bcc, Some(list(&["marco@example.com"])));
+        assert_eq!(fields.bcc, Some(list(&["erin@example.com"])));
         assert_eq!(fields.subject.as_deref(), Some("Angebot"));
         assert_eq!(dropped, Vec::<String>::new());
         // An empty `to` counts as left out: a draft needs one.
         let (fields, dropped) = completed(
-            given(Some(Vec::new()), Some(list(&["simon@example.com"]))),
+            given(Some(Vec::new()), Some(list(&["grace@example.com"]))),
             Some(old()),
         )
         .unwrap();
         assert_eq!(fields.to, Some(list(&["Bob <bob@example.com>"])));
-        assert_eq!(fields.bcc, Some(list(&["simon@example.com"])));
-        assert_eq!(dropped, ["marco@example.com"]);
+        assert_eq!(fields.bcc, Some(list(&["grace@example.com"])));
+        assert_eq!(dropped, ["erin@example.com"]);
 
         let err = completed(given(None, None), None).err().unwrap();
         assert!(err.contains("to and subject are missing"), "{err}");
@@ -2087,7 +2100,7 @@ mod tests {
             .subject("x")
             .text_body("y");
         let (builder, shown) = stamp_identity_headers(builder, "example.com");
-        let bcc = parse_recipients(Some(&list(&["Marco <marco@example.com>"]))).unwrap();
+        let bcc = parse_recipients(Some(&list(&["Erin <erin@example.com>"]))).unwrap();
         let to = parse_recipients(Some(&list(&["kunde@example.com"]))).unwrap();
         let raw = addressed(builder, &to, &[], &bcc).write_to_vec().unwrap();
         let parsed = crate::email::parse_email(1, "Drafts", &raw, vec![]);
@@ -2097,7 +2110,7 @@ mod tests {
             "{shown}"
         );
         assert_eq!(parsed.bcc.len(), 1);
-        assert_eq!(parsed.bcc[0].address, "marco@example.com");
+        assert_eq!(parsed.bcc[0].address, "erin@example.com");
         assert!(parsed.cc.is_empty());
     }
 
@@ -2620,6 +2633,14 @@ mod tests {
         )
         .await
         .unwrap_err();
+        assert!(err.contains("subject exceeds"), "{err}");
+        // A revision reads the draft it replaces first. A subject over the
+        // cap is refused before that read as well.
+        let revision = DraftEmailRequest {
+            replaces_uid: Some(5),
+            ..email(&["a@example.com"], "x".repeat(MAX_SUBJECT_BYTES + 1))
+        };
+        let err = draft_email(&s, revision).await.unwrap_err();
         assert!(err.contains("subject exceeds"), "{err}");
 
         let err = draft_forward(

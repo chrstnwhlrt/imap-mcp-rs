@@ -536,7 +536,7 @@ async fn get_folder_names_lists_every_mailbox_and_serves_repeats_from_cache() {
         );
     }
 
-    // The result is cached for the session (IMAP LIST runs once). A cache that
+    // The second call is served from the cache, without a LIST. A cache that
     // returned something different on the second call would make folder
     // resolution depend on how often it was asked.
     let second = client.get_folder_names().await.expect("second call failed");
@@ -896,10 +896,6 @@ async fn draft_replacement_keeps_new_version_and_drops_the_old() {
 /// which async-imap queues where nothing reads it. `list_emails` used to page
 /// by the count of its original SELECT and never showed what arrived after
 /// it, for as long as the folder stayed selected.
-///
-/// Only the listing is asserted, not `total`: other tests append to and
-/// expunge from the same Drafts folder while this one runs, so an exact
-/// before/after count would race them.
 #[tokio::test]
 #[ignore = "requires GreenMail via ./test-server.sh"]
 async fn list_emails_sees_mail_that_arrived_after_the_folder_was_selected() {
@@ -1208,7 +1204,7 @@ async fn drafts_carry_their_blind_copies_and_are_found_by_message_id() {
     let uid = client
         .save_draft(
             b"From: test@localhost\r\nTo: kunde@example.com\r\n\
-              Bcc: Marco <marco@example.com>, jannis@example.com\r\n\
+              Bcc: Erin <erin@example.com>, frank@example.com\r\n\
               Message-ID: <bcc-probe@uidtest>\r\nSubject: BCC probe\r\n\r\nbody\r\n",
         )
         .await
@@ -1221,7 +1217,7 @@ async fn drafts_carry_their_blind_copies_and_are_found_by_message_id() {
         .expect("reading the headers failed")
         .expect("the draft's headers");
     let bcc: Vec<&str> = headers.bcc.iter().map(|a| a.address.as_str()).collect();
-    assert_eq!(bcc, ["marco@example.com", "jannis@example.com"]);
+    assert_eq!(bcc, ["erin@example.com", "frank@example.com"]);
     assert_eq!(headers.subject, "BCC probe");
     assert!(
         client
@@ -1254,8 +1250,8 @@ async fn drafts_carry_their_blind_copies_and_are_found_by_message_id() {
 
 /// In a sent folder the bounds cut at when an email was sent, its Date
 /// header, and the server narrows by SENTSINCE and SENTBEFORE: Exchange
-/// keeps the arrival time of the draft an email was sent from, two hours
-/// and more before it went out. Stored now and dated two hours ahead, the
+/// keeps the arrival time of the draft an email was sent from, which can
+/// lie hours before it went out. Stored now and dated two hours ahead, the
 /// probe is that case: only the cut on the header finds it after the next
 /// hour, and only the cut on the arrival before it.
 #[tokio::test]

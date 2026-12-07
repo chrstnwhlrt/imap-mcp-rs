@@ -38,9 +38,10 @@ msg1['Message-ID'] = make_msgid(domain='example.com')
 with smtplib.SMTP('127.0.0.1', 3025) as s:
     s.send_message(msg1)
 
-# Sleep 1.1s between sends so the auto-generated Date: headers (which are
-# second-granular) differ — the integration tests rely on chronological
-# order to assert 'alice's original comes before bob's reply'.
+# Sleep 1.1s between sends: the mails carry no Date header (smtplib adds
+# none), so their arrival time stands in for it, which counts whole
+# seconds. The integration tests rely on chronological order to assert
+# 'alice's original comes before bob's reply'.
 time.sleep(1.1)
 
 msg2 = MIMEText('Thanks Alice, I reviewed the Q2 numbers. Looks good!')

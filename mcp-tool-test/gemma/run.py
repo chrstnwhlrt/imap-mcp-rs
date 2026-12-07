@@ -10,7 +10,8 @@ why.py. Before every conversation the world is set back (welt.py reset),
 after it the mailbox is read (mailstate.py), so that a check sees what the
 conversation changed.
 
-    run.py TAG [--runs N] [--only REGEX] [--texts FILE] [--set NAME]
+    run.py TAG [--runs N] [--only REGEX] [--texts FILE] [--set NAME] [--config FILE] [--binary PATH]
+               [--server-arg ARG]
     run.py TAG --judge        score the answers of TAG again
 
 The checkout of Otomo, with a release build of otomo-probe and its
@@ -299,7 +300,7 @@ def main():
                    help="the set of requests to ask")
     p.add_argument("--binary", default=BINARY, help="the imap-mcp-rs to measure (default: this repository's release build)")
     p.add_argument("--server-arg", action="append", default=[], help="an argument for the server")
-    p.add_argument("--config", default="config.toml", help="the server's configuration in the world's run/ (config-nur-lesen.toml: both accounts read only, for --set nurlesen)")
+    p.add_argument("--config", default="config.toml", help="the server's configuration in the world's run/ (config-nur-lesen.toml: both accounts read only, for --set nurlesen and freshnurlesen)")
     a = p.parse_args()
     global CONFIG
     CONFIG = a.config

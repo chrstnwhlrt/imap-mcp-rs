@@ -3,8 +3,9 @@
 //! The config file is operator-owned and declarative — the server never
 //! writes it. Providers with refresh-token rotation (Entra) hand out a new
 //! refresh token on every grant, so the *current* token is server-state,
-//! not configuration. It lives here: `$XDG_STATE_HOME/imap-mcp-rs/tokens.toml`
-//! (0600, dir 0700), keyed by `username|host|client_id` so it survives
+//! not configuration. It lives here: `$XDG_STATE_HOME/imap-mcp-rs/tokens.toml`,
+//! on macOS in the local data dir (see `state_dir`), 0600 with the dir at
+//! 0700, keyed by `username|host|client_id` so it survives
 //! account renames and is shared by configs reaching the same mailbox
 //! through the same app registration (see [`account_key`]).
 //!
@@ -229,9 +230,9 @@ fn store_in(dir: &Path, key: &str, refresh_token: &str) -> Result<()> {
     }
     fs::rename(&tmp_path, &data_path)
         .with_context(|| format!("Failed to replace {}", data_path.display()))?;
-    // Log the mailbox part of the key but not its trailing client id: the
-    // config's Debug impl redacts that, and the README promises to keep it
-    // out of logs. `username|host` is already in the startup lines.
+    // Log the mailbox part of the key but not its trailing client id, which
+    // the config's Debug impl redacts as well. `username|host` is already in
+    // the startup lines.
     let mailbox = key.rsplit_once('|').map_or(key, |(mailbox, _)| mailbox);
     tracing::info!(mailbox = %mailbox, "Persisted OAuth2 refresh token");
     Ok(())

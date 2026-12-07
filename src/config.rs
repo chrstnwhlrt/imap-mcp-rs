@@ -191,9 +191,9 @@ pub struct AccountConfig {
     /// message in the folder — including ones flagged by a concurrent
     /// client (phone, webmail) that hasn't expunged yet. On modern servers
     /// (Gmail, Outlook 365, Dovecot, Cyrus) UIDPLUS is universal and this
-    /// never matters; on older/custom servers a permanent delete, and a move
-    /// where the server has no MOVE either, will refuse unless this is
-    /// explicitly enabled.
+    /// never matters; on older/custom servers a permanent delete, the deletion
+    /// of a draft and a move where the server has no MOVE either refuse unless
+    /// this is explicitly enabled.
     #[serde(default)]
     pub allow_unsafe_expunge: bool,
     pub allowed_folders: Option<Vec<String>>,
@@ -393,7 +393,7 @@ pub fn load_config(path: Option<&str>) -> Result<ServerConfig> {
     if config.allowed_attachment_dirs.is_empty() {
         bail!(
             "`allowed_attachment_dirs = []` is invalid — omit the field for the default \
-             (XDG_RUNTIME_DIR), or list the dirs from which attachments may be read"
+             download directory, or list the dirs from which attachments may be read"
         );
     }
     // Nothing expands `~`: `"~/Downloads"` made the server create a literal
