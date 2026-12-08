@@ -770,7 +770,11 @@ for _n in range(5):
         f"Message-ID: <e2e-scan-plain-{_n}@example.com>\r\nSubject: E2E scan plain {_n}\r\n\r\nohne Anhang\r\n"
     ).encode())
 _other.logout()
-_scan = {"folder": "Bücher", "has_attachments": True, "since": datetime.now().date().isoformat()}
+# A date two days back: the server compares days in its own zone (GreenMail
+# runs in UTC), so around midnight today's local date can still lie ahead of
+# the day the emails just stored arrived on there.
+_scan = {"folder": "Bücher", "has_attachments": True,
+         "since": (datetime.now() - timedelta(days=2)).date().isoformat()}
 scan2 = call("search_emails", {**_scan, "limit": 2})
 scan10 = call("search_emails", {**_scan, "limit": 10})
 scan_off = call("search_emails", {**_scan, "limit": 2, "offset": 2})
