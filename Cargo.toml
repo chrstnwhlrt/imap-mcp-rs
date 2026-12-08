@@ -54,6 +54,10 @@ base64 = "0.23.1"
 # clients do, instead of mail-builder's UTC fallback.
 ammonia = "4.2.5"
 jiff = "1.0.0"
+# A sender domain with an umlaut goes into generated Message-IDs and
+# Content-IDs in its ASCII form (Punycode). Already in the tree through
+# ammonia's `url`.
+idna = "1.1.0"
 
 # `geteuid` for the owner check of the attachment directory: std has no safe
 # way to ask for the process's user. Already in the tree through tokio and

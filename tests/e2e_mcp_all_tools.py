@@ -673,6 +673,37 @@ ok(
     [e["uid"] for e in by_id.get("emails", [])] == [r_bcc3["uid"]],
     str(by_id)[:300],
 )
+# A search for one email (message_id) over every folder ends at the first
+# folder that has it, and INBOX, the drafts and the sent folder come first.
+# A copy of the draft in another folder is then not searched: the row is the
+# draft's own and matched counts it alone. An email in a later folder is
+# still found.
+_other = imaplib.IMAP4_SSL("127.0.0.1", 3993, ssl_context=_ctx)
+_other.login("test", "password")
+_other.select(drafts_folder)
+_other.uid("COPY", str(r_bcc3["uid"]), "B&APw-cher")
+_other.logout()
+twin = call("search_emails", {"message_id": r_bcc3["message_id"]})
+ok(
+    "search_emails: message_id without folder ends at the drafts, a copy elsewhere unsearched",
+    [(e["folder"], e["uid"]) for e in twin.get("emails", [])] == [(drafts_folder, r_bcc3["uid"])]
+    and twin.get("matched") == 1,
+    str(twin)[:300],
+)
+later = call("search_emails", {"message_id": "<e2e-reply-all@example.com>"})
+ok(
+    "search_emails: message_id without folder finds an email in a later folder",
+    [e["folder"] for e in later.get("emails", [])] == ["Steuer"] and later.get("matched") == 1,
+    str(later)[:300],
+)
+_other = imaplib.IMAP4_SSL("127.0.0.1", 3993, ssl_context=_ctx)
+_other.login("test", "password")
+_other.select("B&APw-cher")
+_typ, _hits = _other.uid("SEARCH", None, "HEADER", "Message-ID", r_bcc3["message_id"].strip("<>"))
+for _uid in (_hits[0] or b"").split():
+    _other.uid("STORE", _uid, "+FLAGS", "(\\Deleted)")
+_other.expunge()
+_other.logout()
 compact_drafts = call("list_drafts", {"compact": True})
 c_row = next((d for d in compact_drafts.get("drafts", []) if d.get("uid") == r_bcc3["uid"]), {})
 ok(

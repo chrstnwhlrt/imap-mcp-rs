@@ -1439,6 +1439,7 @@ pub async fn search_emails(server: &ImapMcpServer, req: SearchEmailsRequest) -> 
         single,
         fetch_limit,
         offset,
+        first_hit: looks_for_one_email(&req),
     };
     let (unicode, ascii) = (unicode.as_ref(), ascii.as_ref());
     let mut answers = across::read_each(&targets, |account, client| async move {
@@ -1546,6 +1547,9 @@ struct Search<'a> {
     single: bool,
     fetch_limit: u32,
     offset: u32,
+    /// The search looks for one email (`message_id`): over every folder it
+    /// ends at the first folder that has it (see [`search_folders`]).
+    first_hit: bool,
 }
 
 impl Search<'_> {
@@ -1570,26 +1574,16 @@ impl Search<'_> {
                 }
                 Err(e) => return Answer::Failed(client.check_error(e).to_string()),
             },
-            // Every folder, INBOX first so its copy of a Gmail message
-            // shown under several labels wins the dedup below (better than
-            // an `[Gmail]/All Mail` or label-folder UID).
+            // Every folder, in the order of `search_rank`.
             None => match client.current_folder_names().await {
                 Ok(mut names) => {
-                    names.sort_by_key(|f| i32::from(!f.eq_ignore_ascii_case("INBOX")));
+                    names.sort_by_key(|f| search_rank(f));
                     names
                 }
                 Err(e) => return Answer::Failed(client.check_error(e).to_string()),
             },
         };
-        let searched = search_folders(
-            &mut client,
-            &folders,
-            (criteria, filter.sent_criteria.as_deref()),
-            self.fetch_limit,
-            self.offset,
-            &filter.post,
-        )
-        .await;
+        let searched = search_folders(&mut client, &folders, criteria, filter, self).await;
         // Release the mutex before CPU-bound filtering and dedup so parallel
         // tool calls on the same account aren't blocked.
         drop(client);
@@ -1635,6 +1629,15 @@ impl Search<'_> {
         let matched = server_matched.max(u32::try_from(rows.len()).unwrap_or(u32::MAX));
         Answer::Done((rows, matched))
     }
+}
+
+/// Whether the request looks for one email: a `message_id` that leaves an
+/// id to search for (see [`Search::first_hit`]).
+fn looks_for_one_email(req: &SearchEmailsRequest) -> bool {
+    req.message_id
+        .as_deref()
+        .and_then(crate::imap_client::message_id_criterion)
+        .is_some()
 }
 
 /// Whether the request looks for words (text, sender, recipient, subject).
@@ -1783,6 +1786,29 @@ async fn newest_inbox_rows(
     )
 }
 
+/// Where a folder comes in a search of every folder: the drafts, the sent
+/// folder and INBOX first, then the others in the order the server lists
+/// them. The copy a row shows of an email in several folders is the first
+/// one found (see the dedup in [`Search::account`]), so a draft or a sent
+/// email shows with the UID of its own folder. On Gmail that came from
+/// `[Gmail]/All Mail` before, which lists before the drafts, and `replaces_uid`
+/// cannot take it. INBOX still comes before the label folders and All Mail.
+///
+/// A search for one email ends at the first folder that has it (see
+/// [`search_folders`]). By `message_id` that is mostly a draft a mail
+/// program saved anew, or the email sent from it, which on Exchange keeps
+/// the draft's Message-ID. Hence the drafts and the sent folder before
+/// INBOX, the slowest of the three to search: on Exchange 0.3 s, 0.5 to
+/// 1.2 s and 1.9 to 3.8 s by Message-ID.
+fn search_rank(folder: &str) -> u8 {
+    match crate::imap_client::detect_folder_role(folder) {
+        Some("drafts") => 0,
+        Some("sent") => 1,
+        _ if folder.eq_ignore_ascii_case("INBOX") => 2,
+        _ => 3,
+    }
+}
+
 /// Search `folders` one after another and collect the rows together with the
 /// server-side match count, summed over the folders. That count stays
 /// separate from what is delivered, so a caller can tell "this is all of it"
@@ -1797,13 +1823,21 @@ async fn newest_inbox_rows(
 /// caller to retry. When no folder could be searched at all, the refusal is
 /// the answer: an empty result would read as "no matches", whether the one
 /// folder was misspelled or the server refused the criteria everywhere.
+///
+/// A search for one email (`Search::first_hit`) ends at the first folder
+/// with a row that `filter` keeps: the other folders could only hold copies
+/// of it, which the dedup in [`Search::account`] drops anyway. Over every
+/// folder of an Exchange account (83 folders) such a search took 23 to 42 s
+/// and held the account all the while, so that nine of them sent at once
+/// waited minutes for each other. A draft or a sent email is now found in
+/// the first or second folder (see [`search_rank`]). `matched` then counts
+/// the folders searched up to there.
 async fn search_folders(
     client: &mut crate::imap_client::ImapClient,
     folders: &[String],
-    (criteria, sent_criteria): (&str, Option<&str>),
-    fetch_limit: u32,
-    offset: u32,
-    post: &PostFetchFilter,
+    criteria: &str,
+    filter: &ClientFilter,
+    search: Search<'_>,
 ) -> Result<(Vec<EmailSummary>, u32), String> {
     let mut rows = Vec::new();
     let mut server_matched: u32 = 0;
@@ -1811,19 +1845,25 @@ async fn search_folders(
     let mut refusal: Option<String> = None;
     // A sent folder takes its date bounds as when an email was sent (see
     // `ClientFilter::sent_criteria`); every other folder as when it came.
-    let by_date_header = post.by_date_header();
+    let by_date_header = filter.post.by_date_header();
     for folder in folders {
-        let (criteria, post) = sent_criteria
+        let (criteria, post) = filter
+            .sent_criteria
+            .as_deref()
             .filter(|_| crate::imap_client::detect_folder_role(folder) == Some("sent"))
-            .map_or((criteria, post), |sent| (sent, &by_date_header));
+            .map_or((criteria, &filter.post), |sent| (sent, &by_date_header));
         match client
-            .search_emails(folder, criteria, fetch_limit, offset, post)
+            .search_emails(folder, criteria, search.fetch_limit, search.offset, post)
             .await
         {
             Ok((results, matched)) => {
                 searched_any = true;
                 server_matched = server_matched.saturating_add(matched);
+                let found = results.iter().any(|row| filter.matches(row));
                 rows.extend(results);
+                if search.first_hit && found {
+                    break;
+                }
             }
             Err(e) => {
                 let err_str = e.to_string();
@@ -2743,6 +2783,61 @@ mod tests {
                 "{nothing}: {err}"
             );
         }
+    }
+
+    /// A search for one email is one with a `message_id` that leaves an id
+    /// to search for. Only such a search ends at the first folder with it.
+    #[test]
+    fn a_message_id_makes_a_search_for_one_email() {
+        let with = |id: Option<&str>| SearchEmailsRequest {
+            message_id: id.map(String::from),
+            from: Some("anna".into()),
+            ..empty_req()
+        };
+        assert!(looks_for_one_email(&with(Some("<d1@example.com>"))));
+        assert!(looks_for_one_email(&with(Some("&lt;d1@example.com&gt;"))));
+        for nothing in [None, Some(""), Some("<>"), Some("&lt;&gt;")] {
+            assert!(!looks_for_one_email(&with(nothing)), "{nothing:?}");
+        }
+    }
+
+    /// A search of every folder takes the drafts, the sent folder and INBOX
+    /// first, the others after them in the order the server lists them. On
+    /// Gmail the drafts thus come before All Mail, which lists before them,
+    /// and INBOX still before the label folders and All Mail.
+    #[test]
+    fn every_folder_is_searched_drafts_sent_and_inbox_first() {
+        let mut names: Vec<String> = [
+            "Archiv",
+            "Notes",
+            "[Google Mail]",
+            "[Google Mail]/Alle Nachrichten",
+            "[Google Mail]/Entw&APw-rfe",
+            "[Google Mail]/Gesendet",
+            "[Google Mail]/Papierkorb",
+            "INBOX",
+            "Gesendete Elemente",
+            "Entw&APw-rfe",
+        ]
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+        names.sort_by_key(|f| search_rank(f));
+        assert_eq!(
+            names,
+            [
+                "[Google Mail]/Entw&APw-rfe",
+                "Entw&APw-rfe",
+                "[Google Mail]/Gesendet",
+                "Gesendete Elemente",
+                "INBOX",
+                "Archiv",
+                "Notes",
+                "[Google Mail]",
+                "[Google Mail]/Alle Nachrichten",
+                "[Google Mail]/Papierkorb",
+            ]
+        );
     }
 
     /// A search word that names an account is found in any criterion and

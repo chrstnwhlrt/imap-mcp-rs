@@ -3,6 +3,52 @@
 Notable changes per release. Versions follow [semantic versioning](https://semver.org):
 the MCP tool surface and the config format are the public API.
 
+## 3.3.2
+
+A search by `message_id` without `folder` ends at the first folder that has
+the email, and a sender domain with an umlaut gives a Message-ID in ASCII.
+`initialize`, `server/discover` and `tools/list` are byte for byte those of
+3.3.1 apart from the version.
+
+### Changed
+
+- **A search by `message_id` without `folder` ends at the first folder that
+  has the email.** It went through every folder and held the account all
+  the while: 23 to 42 s on an Exchange account with 83 folders, and nine such
+  searches sent at once waited minutes for each other. The drafts, the sent
+  folder and INBOX now come first. A Message-ID mostly names a draft that a
+  mail program saved anew, or on Exchange the email sent from a draft, which
+  keeps the draft's Message-ID. Measured on that account, a draft took 0.4 s
+  instead of 38.5 s, a sent email 1.1 s instead of 28 s, an email in INBOX
+  or in a folder after it about 4 s instead of 31 s. `matched` counts the
+  folders searched up to there. On Gmail, where a draft is in All Mail as
+  well, it said 2 with `has_more: true` beside the one row.
+- **A search of every folder takes the drafts, the sent folder and INBOX
+  first**, the other folders after them in the order the server lists them.
+  The copy a row shows of an email in several folders is the first one
+  found. On Gmail a draft or a sent email came from `[Gmail]/All Mail`,
+  which lists before the drafts, and the UID of a draft there is not one
+  `replaces_uid` takes. Each now comes from its own folder, and INBOX still
+  comes before the label folders and All Mail. Over both accounts of the
+  live test the same searches returned the same emails, two rows of a Gmail
+  search for the user's own emails now from the sent folder instead of All
+  Mail.
+
+### Fixed
+
+- **A sender domain with an umlaut gave a Message-ID outside ASCII.** The
+  domain of generated Message-IDs and of the Content-IDs of inline images
+  now goes in its ASCII form (`müller.de` as `xn--mller-kva.de`), as
+  RFC 5322 asks, and a domain without such a form becomes
+  `message-id.invalid`. Outlook 365 finds nothing by a search in UTF-8, so
+  `search_emails` could not find such a draft there by its `message_id`, and
+  the lookup of a saved draft's UID sent the id in a quoted string, which
+  RFC 3501 limits to ASCII (Dovecot took it anyway). The `idna` crate this
+  needs was in the tree already, through `ammonia`.
+
+422 unit tests (419 in the library, three in the binary), 26 GreenMail
+integration tests and 101 checks in the MCP end-to-end script.
+
 ## 3.3.1
 
 A revision of a reply keeps its recipients, and a `message_id` written with

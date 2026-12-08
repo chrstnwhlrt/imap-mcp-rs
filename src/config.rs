@@ -6,12 +6,17 @@
 //! independent of the configured `allowed_folders` whitelist.
 
 use std::{
+    borrow::Cow,
     env, fs,
     path::{Path, PathBuf},
 };
 
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
+
+/// The Message-ID domain where there is no usable one (see
+/// [`AccountConfig::message_id_domain`]): RFC 2606 reserves `.invalid`.
+const INVALID_MESSAGE_ID_DOMAIN: &str = "message-id.invalid";
 
 #[derive(Debug, Deserialize, Clone)]
 pub struct ServerConfig {
@@ -214,16 +219,27 @@ impl AccountConfig {
     /// otherwise the RFC 2606 reserved `.invalid` TLD (never a real host).
     /// An empty config value counts as unset — honouring it would mint
     /// malformed ids like `<uuid@>` in Message-ID and Content-ID headers.
-    pub fn message_id_domain(&self) -> &str {
-        if let Some(domain) = self.message_id_domain.as_deref()
-            && !domain.is_empty()
-        {
-            return domain;
+    ///
+    /// Always ASCII: a domain with an umlaut goes in its ASCII form (IDNA,
+    /// `müller.de` as `xn--mller-kva.de`), and one without such a form gets
+    /// the reserved TLD as well. RFC 5322 allows no other characters in a
+    /// Message-ID, and the lookup of a saved draft's UID sends the id as a
+    /// quoted string, which RFC 3501 limits to ASCII.
+    pub fn message_id_domain(&self) -> Cow<'_, str> {
+        let domain = match self.message_id_domain.as_deref() {
+            Some(domain) if !domain.is_empty() => domain,
+            _ => match self.sender_address().rsplit_once('@') {
+                Some((_, domain)) if !domain.is_empty() => domain,
+                _ => return Cow::Borrowed(INVALID_MESSAGE_ID_DOMAIN),
+            },
+        };
+        if domain.is_ascii() {
+            return Cow::Borrowed(domain);
         }
-        match self.sender_address().rsplit_once('@') {
-            Some((_, domain)) if !domain.is_empty() => domain,
-            _ => "message-id.invalid",
-        }
+        idna::domain_to_ascii_strict(domain)
+            .ok()
+            .filter(|ascii| !ascii.is_empty() && ascii.is_ascii())
+            .map_or(Cow::Borrowed(INVALID_MESSAGE_ID_DOMAIN), Cow::Owned)
     }
 }
 
@@ -751,6 +767,28 @@ mod tests {
         )
         .unwrap();
         assert_eq!(account.message_id_domain(), "message-id.invalid");
+    }
+
+    /// A domain with an umlaut goes into the Message-ID in its ASCII form,
+    /// the sender's and a configured one alike. One without such a form
+    /// gets the reserved TLD. An ASCII domain stays as written, its case
+    /// included.
+    #[test]
+    fn message_id_domain_is_ascii_for_a_domain_with_an_umlaut() {
+        let account = account_toml("email = \"anna@müller.de\"\n");
+        assert_eq!(account.message_id_domain(), "xn--mller-kva.de");
+        let account = account_toml("message_id_domain = \"BÜRO.Example\"\n");
+        assert_eq!(account.message_id_domain(), "xn--bro-hoa.example");
+        for unusable in ["mü ller.de", "mü_ller.de", "ü..de"] {
+            let account = account_toml(&format!("message_id_domain = \"{unusable}\"\n"));
+            assert_eq!(
+                account.message_id_domain(),
+                "message-id.invalid",
+                "{unusable}"
+            );
+        }
+        let account = account_toml("message_id_domain = \"Mail.Example.NET\"\n");
+        assert_eq!(account.message_id_domain(), "Mail.Example.NET");
     }
 
     /// Scratch base for the attachment-dir tests; removed on drop.

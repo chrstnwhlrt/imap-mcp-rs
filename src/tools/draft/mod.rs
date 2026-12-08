@@ -176,7 +176,7 @@ impl DraftAccount {
             from: config.sender_address().to_string(),
             name: config.name.clone(),
             display_name: config.display_name.clone(),
-            message_id_domain: config.message_id_domain().to_string(),
+            message_id_domain: config.message_id_domain().into_owned(),
             signatures: Signatures::resolve(
                 config.signature_html.as_deref(),
                 config.signature_text.as_deref(),
@@ -2162,6 +2162,27 @@ mod tests {
         assert_eq!(parsed.bcc.len(), 1);
         assert_eq!(parsed.bcc[0].address, "erin@example.com");
         assert!(parsed.cc.is_empty());
+    }
+
+    /// A sender domain with an umlaut goes into the Message-ID in its ASCII
+    /// form, so the id a draft response names is one every server finds.
+    #[test]
+    fn a_sender_domain_with_an_umlaut_gives_an_ascii_message_id() {
+        let config: crate::config::AccountConfig = toml::from_str(
+            "name = \"A\"\nhost = \"h\"\nusername = \"anna@müller.de\"\npassword = \"p\"\n",
+        )
+        .unwrap();
+        let account = DraftAccount::from_config(&config);
+        assert_eq!(account.message_id_domain, "xn--mller-kva.de");
+        let builder = MessageBuilder::new()
+            .from("anna@example.com")
+            .subject("x")
+            .text_body("y");
+        let (builder, shown) = stamp_identity_headers(builder, &account.message_id_domain);
+        assert!(shown.ends_with("@xn--mller-kva.de>"), "{shown}");
+        let raw = builder.write_to_vec().unwrap();
+        let parsed = crate::email::parse_email(1, "Drafts", &raw, vec![]);
+        assert_eq!(parsed.message_id.as_deref(), Some(shown.as_str()));
     }
 
     #[test]

@@ -766,6 +766,7 @@ dependencies = [
  "base64",
  "dirs",
  "futures-util",
+ "idna",
  "jiff",
  "libc",
  "mail-builder",
