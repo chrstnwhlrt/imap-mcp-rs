@@ -789,6 +789,28 @@ ok(
     str({k: scan10.get(k) for k in ("matched", "returned", "has_more")})
     + str({k: scan_off.get(k) for k in ("matched", "returned", "has_more")}),
 )
+# Over every folder the filtered rows of each folder are deduplicated, and the
+# copy of one in INBOX is not counted twice; by message_id the search ends in
+# the first folder with a match, INBOX before Bücher.
+_other = imaplib.IMAP4_SSL("127.0.0.1", 3993, ssl_context=_ctx)
+_other.login("test", "password")
+_other.select("B&APw-cher")
+_typ, _hits = _other.uid("SEARCH", None, "HEADER", "Message-ID", "e2e-scan-file-2@example.com")
+_other.uid("COPY", (_hits[0] or b"0").split()[-1].decode(), "INBOX")
+_other.logout()
+everywhere_scan = call("search_emails", {"subject": "E2E scan file", "has_attachments": True, "since": _scan["since"]})
+ok(
+    "search_emails over every folder with a client-side filter: a copy in INBOX counted once",
+    sorted(e.get("subject") for e in everywhere_scan.get("emails", [])) == ["E2E scan file 0", "E2E scan file 1", "E2E scan file 2"]
+    and everywhere_scan.get("matched") == 3 and everywhere_scan.get("has_more") is False,
+    str({k: everywhere_scan.get(k) for k in ("matched", "returned", "has_more", "error")}),
+)
+by_id_scan = call("search_emails", {"message_id": "<e2e-scan-file-2@example.com>", "has_attachments": True, "since": _scan["since"]})
+ok(
+    "search_emails by message_id with a client-side filter: ends in INBOX, the first folder with it",
+    [e.get("folder") for e in by_id_scan.get("emails", [])] == ["INBOX"] and by_id_scan.get("matched") == 1,
+    str({k: by_id_scan.get(k) for k in ("matched", "returned", "error")}) + str([e.get("folder") for e in by_id_scan.get("emails", [])]),
+)
 _other = imaplib.IMAP4_SSL("127.0.0.1", 3993, ssl_context=_ctx)
 _other.login("test", "password")
 for _box, _mid in (
@@ -796,6 +818,7 @@ for _box, _mid in (
     ("B&APw-cher", "<e2e-twin-probe@example.com>"),
     ("INBOX", "<e2e-twin-probe@example.com>"),
     ("B&APw-cher", "e2e-scan-"),
+    ("INBOX", "e2e-scan-"),
 ):
     _other.select(_box)
     _typ, _hits = _other.uid("SEARCH", None, "HEADER", "Message-ID", _mid.strip("<>"))
