@@ -361,10 +361,15 @@ const CERTAIN_SEARCH_FROM: usize = 50;
 
 /// The days the SENTSINCE and SENTBEFORE of [`PostFetchFilter::certain_keys`]
 /// stay between. Dovecot (2.3.21) keeps the date of the Date header as an
-/// unsigned count of seconds in 32 bits: an email without a usable one
-/// counts as 1 January 1970, and one dated before 1970 wraps around to a
-/// day after 1 January 2038. Read by this server, the one is cut at its
-/// arrival, the other at its own date.
+/// unsigned count of seconds in 32 bits. An email without a date it can
+/// read counts as 1 January 1970, and a date outside 1970 to 7 February
+/// 2106 wraps around: one from 14 December 1901 to 1969 lands after
+/// 19 January 2038. These days leave both out, since this server cuts such
+/// an email elsewhere (at its arrival, at its own date). A date before
+/// 14 December 1901 or after 7 February 2106 can land between them, and no
+/// SEARCH key tells it from an email sent on that day: it can then count as
+/// certain, so `matched` counts it while the cut on its row leaves it out.
+/// Accepted, since no mail program dates an email it sends that far off.
 const FIRST_CERTAIN_DAY: jiff::civil::Date = jiff::civil::date(1970, 1, 2);
 const LAST_CERTAIN_DAY: jiff::civil::Date = jiff::civil::date(2038, 1, 1);
 
@@ -4263,8 +4268,10 @@ mod tests {
     }
 
     /// The keys of the certain emails stay between 2 January 1970 and
-    /// 1 January 2038, where Dovecot's date of a Date header is the date it
-    /// says, whatever the bounds. Without a bound there are none.
+    /// 1 January 2038, which leave out Dovecot's date of an email without a
+    /// readable Date header and of one dated from 14 December 1901 to 1969
+    /// (see `FIRST_CERTAIN_DAY`), whatever the bounds. Without a bound there
+    /// are none.
     #[test]
     fn the_certain_keys_stay_between_1970_and_2038() {
         let keys = |since: Option<&str>, before: Option<&str>| {

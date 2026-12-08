@@ -18,8 +18,9 @@ parameters alone.
   Every draft response names its `bcc`. Of the drafts written that
   day 18 were replies, each with the same three blind copies the user
   added by hand. One went out without them.
-- **A revision keeps the blind copies it leaves out**, as it keeps `to`,
-  `cc` and the subject. A `bcc` the revision gives replaces the old one.
+- **A revision keeps the blind copies it leaves out**, in all three draft
+  tools, as a revision of `draft_email` or `draft_forward` keeps `to` and
+  `cc`. A `bcc` the revision gives replaces the old one.
   `bcc_warning` names the addresses it leaves out, so a model that passed
   one address to add it learns that it removed the others. Until now a
   revision dropped every blind copy without a word.
