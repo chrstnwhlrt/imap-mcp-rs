@@ -674,7 +674,7 @@ ok(
     str(by_id)[:300],
 )
 # A search for one email (message_id) over every folder ends at the first
-# folder that has it, and INBOX, the drafts and the sent folder come first.
+# folder that has it, and the drafts, the sent folder and INBOX come first.
 # A copy of the draft in another folder is then not searched: the row is the
 # draft's own and matched counts it alone. An email in a later folder is
 # still found.
