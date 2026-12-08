@@ -3,6 +3,30 @@
 Notable changes per release. Versions follow [semantic versioning](https://semver.org):
 the MCP tool surface and the config format are the public API.
 
+## 3.3.1
+
+A revision of a reply keeps its recipients, and a `message_id` written with
+HTML escapes is found. `initialize`, `server/discover` and `tools/list` are
+byte for byte those of 3.3.0 apart from the version.
+
+### Fixed
+
+- **A revision of a reply kept only its blind copies.** `draft_reply` with
+  `replaces_uid` built `To` and `Cc` anew from the email it answers, with
+  `reply_all` false where the call left it out. The revision of a reply to
+  everyone then went to the sender alone, and the recipients the user had
+  changed in the mail program were gone. A revision that leaves out
+  `reply_all` now keeps the `To` and `Cc` of the draft it replaces, as long
+  as that draft answers the same email, and a `cc` it gives adds to that
+  copy. With `reply_all` given, or for a draft that answers another email,
+  the recipients follow from the email it answers, as before.
+- **A `message_id` with HTML-escaped angle brackets found nothing.**
+  `&lt;id&gt;` now counts as `<id>`. A model wrote it that way while testing
+  3.3.0 and got no match without a word.
+
+418 unit tests (415 in the library, three in the binary), 26 GreenMail
+integration tests and 99 checks in the MCP end-to-end script.
+
 ## 3.3.0
 
 A day of drafting in an Exchange account on 7 December 2026 brought up

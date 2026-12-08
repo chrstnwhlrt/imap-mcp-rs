@@ -3030,14 +3030,31 @@ fn safe_display_name(name: &str) -> Option<String> {
 }
 
 /// The SEARCH key for the email whose Message-ID is `id`, given with or
-/// without its angle brackets; `None` when nothing of it is left, since
-/// `HEADER Message-ID ""` would match every message that has one.
+/// without its angle brackets, also as the HTML escapes `&lt;` and `&gt;`;
+/// `None` when nothing of it is left, since `HEADER Message-ID ""` would
+/// match every message that has one. A model that wrote the brackets as
+/// HTML escapes got no match without a word: no Message-ID begins with
+/// `&lt;`.
 ///
 /// The id goes as an astring like every other search term: quoted where it
 /// is ASCII, a literal where it is not, which a quoted string cannot carry
 /// (`build_search_criteria` then puts `CHARSET UTF-8` in front). A draft
 /// whose domain has an umlaut has such an id.
 pub fn message_id_criterion(id: &str) -> Option<String> {
+    let mut id = id.trim();
+    if id
+        .get(..4)
+        .is_some_and(|head| head.eq_ignore_ascii_case("&lt;"))
+    {
+        id = &id[4..];
+    }
+    if let Some(at) = id.len().checked_sub(4)
+        && id
+            .get(at..)
+            .is_some_and(|tail| tail.eq_ignore_ascii_case("&gt;"))
+    {
+        id = &id[..at];
+    }
     let bare: String = id
         .trim()
         .trim_matches(|c| c == '<' || c == '>')
