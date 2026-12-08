@@ -5,6 +5,13 @@ the MCP tool surface and the config format are the public API.
 
 ## 3.3.3
 
+A search with a filter the server cannot judge reads on until the page is
+full, an email in two folders counts once, a revision of a reply keeps the
+subject the user gave it, and a reply to an email of the user's own goes to
+those it went to. `initialize` and `server/discover` are byte for byte those
+of 3.3.2 apart from the version. `tools/list` differs by the description of
+`draft_reply` alone.
+
 ### Changed
 
 - **A reply to an email of the user's own goes to those it went to.**
@@ -16,6 +23,17 @@ the MCP tool surface and the config format are the public API.
   the quote. It now goes to the email's `To` without the user, as in Gmail,
   and reply-all adds its `Cc`. An email the user sent only to themselves
   still goes to the user.
+- **The description of `draft_reply` says so.** It said that the reply goes
+  to the sender, which a model reads as "to the user" for the user's own
+  email, and a follow-up then became a new email without the thread and
+  the quote. It now reads "the reply goes to its sender (to its recipients
+  if the user sent it)". Gemma 4 E4B measured through Otomo, three runs
+  each, got 92 of 99 requests of the catalogue right with either text, 14
+  of 18 drafts among them. Two requests written for this, follow-ups to
+  emails the user sent, came to 0 of 8 either way: in no run did Gemma
+  answer the user's own email. Claude got all four follow-ups right with
+  either text, each in its thread, and the five drafting requests of the
+  catalogue with the new one.
 
 ### Fixed
 
@@ -48,6 +66,9 @@ the MCP tool surface and the config format are the public API.
   `IMAP_WORLD` names another. `run.py` likewise takes its default binary
   and Otomo's checkout from its own folder, as its help says, not from
   `IMAP_WORLD`.
+
+424 unit tests (421 in the library, three in the binary), 26 GreenMail
+integration tests and 108 checks in the MCP end-to-end script.
 
 ## 3.3.2
 
