@@ -49,12 +49,18 @@ by its own; a hidden one is left to the server's default.
 import copy
 import datetime
 import json
+import os
 import re
 import subprocess
 import sys
 import threading
 from zoneinfo import ZoneInfo
 
+# The folder of welt.py, for the emulations that read the world: IMAP_WORLD,
+# else this folder, as in run.py. The assistant starts this proxy in its own
+# folder and with -I, so neither the current folder nor this script's is on
+# the path by itself.
+WORLD = os.environ.get("IMAP_WORLD") or os.path.dirname(os.path.abspath(__file__))
 TEXTS, CALLS, TURNS = sys.argv[1:4]
 COMMAND = sys.argv[sys.argv.index("--") + 1:]
 texts = json.loads(open(TEXTS).read() or "{}")
@@ -191,8 +197,7 @@ def folder_named(value):
 
 def folder_error(name):
     """The server's error for a folder that does not exist, with the folders of the mailbox."""
-    import os
-    sys.path.insert(0, os.environ.get("IMAP_WORLD", "."))
+    sys.path.insert(0, WORLD)
     import welt
     imap = welt.connect("christian")
     try:
@@ -208,8 +213,7 @@ def folder_error(name):
 
 def newest(count):
     """The newest emails of INBOX as the server would list them on an empty search: read from the world."""
-    import os
-    sys.path.insert(0, os.environ.get("IMAP_WORLD", "."))
+    sys.path.insert(0, WORLD)
     import email
     from email import policy
     import welt

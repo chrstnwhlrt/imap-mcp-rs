@@ -42,10 +42,11 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 WORK = HERE / "work"
 WORLD = Path(os.environ.get("IMAP_WORLD") or HERE)
-OTOMO = Path(os.environ.get("OTOMO_DIR") or WORLD.parents[2] / "otomo")
+# Both next to this repository, wherever IMAP_WORLD puts the world.
+OTOMO = Path(os.environ.get("OTOMO_DIR") or HERE.parents[2] / "otomo")
 SERVER = "mail"
 IDENTITY = os.environ.get("OTOMO_IDENTITY") or "Christian"
-BINARY = str(WORLD.parents[1] / "target" / "release" / "imap-mcp-rs")
+BINARY = str(HERE.parents[1] / "target" / "release" / "imap-mcp-rs")
 
 
 def free_port():

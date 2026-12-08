@@ -41,6 +41,13 @@ the MCP tool surface and the config format are the public API.
   candidates are now read in batches until the page is full, at most 500
   per folder, and `offset` skips matches. `matched` counts what passed plus
   the candidates not read, so it is exact once all of them are read.
+- The Gemma kit's proxy broke off at the first empty search or missing
+  folder with the text variants that emulate the newest emails or the
+  folder list there (15 of them, v3c among them). It looked for `welt.py`
+  in the folder Otomo starts it in and now takes its own folder unless
+  `IMAP_WORLD` names another. `run.py` likewise takes its default binary
+  and Otomo's checkout from its own folder, as its help says, not from
+  `IMAP_WORLD`.
 
 ## 3.3.2
 
