@@ -164,7 +164,7 @@ Every `draft_*` response also carries the new draft's own `uid`, so a revision l
 
 With several accounts configured, every tool that works on one email or writes (`get_email`, `get_thread`, `download_attachment`, the organizing and composing tools) **requires** `account`: a silent fallback to the first account once composed drafts from the wrong mailbox under the wrong sender, so an omitted name errors and lists the accounts. The rows of a listing or search name the account to pass. `list_folders`, `list_emails`, `search_emails` and `list_drafts` read all accounts when `account` is left out (see [Multi-Account](#multi-account)). With a single account, `account` is not offered at all.
 
-A failed call returns a tool result flagged `isError: true` whose text is the JSON object `{"error": "...", "retryable": bool}`. A folder that does not exist is refused with the names of the folders there are. A parameter the tool does not have is refused too, with the parameters the tool takes and, where exactly one other tool has it, that tool (`list_emails has no parameter since. ... since is a parameter of search_emails.`). Ignored, `list_emails` with `since` had listed the newest emails of every date without a word. One sent as `null` asks for nothing and passes. An argument the tool cannot read at all (a `uid` that is not a number, a required parameter left out) is refused by the MCP layer before the tool runs: flagged the same way, but as plain text (``failed to deserialize parameters: missing field `uid` ``) without `retryable`. The server's own error responses always carry `retryable`: `true` marks transient conditions (server temporarily unavailable, dropped connection — retrying is sensible), `false` marks facts (folder doesn't exist, UID unknown, permission denied — fix the call instead). Timestamps in results (`date`, `internal_date`) are the machine's local time with its offset, so a model tells the user the time they live in; read from a UTC timestamp, it gave the hour an hour off. The sender's own rendition stays in `date_original` where its offset differs. A message without a usable `Date` header gets its arrival time (INTERNALDATE) as `date` instead of `null`.
+A failed call returns a tool result flagged `isError: true` whose text is the JSON object `{"error": "...", "retryable": bool}`. A folder that does not exist is refused with the names of the folders there are. A parameter the tool does not have is refused too, with the parameters the tool takes and, where exactly one other tool has it, that tool (`list_emails has no parameter since. ... since is a parameter of search_emails.`). Ignored, `list_emails` with `since` had listed the newest emails of every date without a word. One sent as `null` asks for nothing and passes. An argument the tool cannot read at all (a `uid` that is not a number, a required parameter left out) is refused by the MCP layer before the tool runs: flagged the same way, but as plain text (``failed to deserialize parameters: missing field `uid` ``) without `retryable`. The server's own error responses always carry `retryable`: `true` marks transient conditions (server temporarily unavailable, dropped connection — retrying is sensible), `false` marks facts (folder doesn't exist, UID unknown, permission denied — fix the call instead). Timestamps in results (`date`, `internal_date`) are the machine's local time with its offset, so a model tells the user the time they live in; read from a UTC timestamp, it gave the hour an hour off. The sender's own rendition stays in `date_original` where its offset differs. A message without a usable `Date` header gets its arrival time (INTERNALDATE) as `date` instead of `null`. Two `Date` headers, which RFC 5322 does not allow, count as none, since mail servers read either of them.
 
 ## Command line
 
@@ -753,7 +753,7 @@ nix develop                    # Enter dev shell
 cargo build                    # Build debug binary
 nix build                      # Build release binary
 nix flake check                # Run nix build + flake checks
-cargo test --all-targets       # Run the 413 unit tests (integration tests are #[ignore]d)
+cargo test --all-targets       # Run the 417 unit tests (integration tests are #[ignore]d)
 cargo clippy --all-targets -- -D warnings -W clippy::pedantic -W clippy::nursery
 nix profile add .              # Install release binary to PATH
 cargo fmt                      # Format code
@@ -789,7 +789,7 @@ End-to-end tests against the GreenMail container live in `tests/integration_gree
 
 ```bash
 ./test-server.sh                                            # start container
-cargo test --test integration_greenmail -- --ignored        # run all 25 tests
+cargo test --test integration_greenmail -- --ignored        # run all 26 tests
 podman rm -f imap-test                                      # stop container when done
 ```
 
@@ -800,7 +800,7 @@ One layer above, `tests/e2e_mcp_all_tools.py` exercises **every one of the 19 to
 ```bash
 ./test-server.sh                     # fresh container (run right before — the sub-day search asserts a 1-hour window)
 cargo build --release                # or nix build, then pass result/bin/imap-mcp-rs
-python3 tests/e2e_mcp_all_tools.py target/release/imap-mcp-rs   # 94 checks across all 19 tools
+python3 tests/e2e_mcp_all_tools.py target/release/imap-mcp-rs   # 95 checks across all 19 tools
 podman rm -f imap-test
 ```
 
@@ -846,9 +846,9 @@ src/
         │                   delete_draft (25-UID cap), attachment handling, header sanitization
         └── render.rs       Locale presets (EN/DE), Outlook-Web-style HTML bodies, date formatting
 tests/
-├── integration_greenmail.rs  End-to-end tests against GreenMail container (25 tests, `#[ignore]`-gated)
+├── integration_greenmail.rs  End-to-end tests against GreenMail container (26 tests, `#[ignore]`-gated)
 └── e2e_mcp_all_tools.py      MCP-layer end-to-end round: all 19 tools as real JSON-RPC calls, then
-                              two accounts and two read-only accounts (94 checks)
+                              two accounts and two read-only accounts (95 checks)
 mcp-tool-test/gemma/          Measurement kit for small models: mail world, request catalog, runners
                               (see "Measuring with a small model")
 ```

@@ -490,7 +490,7 @@ fn email_from_message(
     // list. Same class of defense as `filename` / `content_type`.
     let subject = sanitize_external_str(message.subject().unwrap_or(""));
 
-    let normalized_date = message.date().as_ref().map(format_datetime);
+    let normalized_date = usable_date(message).as_ref().map(format_datetime);
     let (date, date_original) = match normalized_date {
         Some(n) => (Some(n.utc), n.original),
         None => (None, None),
@@ -748,10 +748,26 @@ fn serialize_shown<S: serde::Serializer>(value: &Option<String>, s: S) -> Result
 /// one.
 pub fn header_date_unix(headers: &[u8]) -> Option<i64> {
     let message = mail_parser::MessageParser::default().parse_headers(headers)?;
-    let date = message.date()?;
+    let date = usable_date(&message)?;
     jiff::Timestamp::from_second(date.to_timestamp())
         .ok()
         .map(jiff::Timestamp::as_second)
+}
+
+/// The `Date` of a message, `None` without a usable one: none, one this
+/// parser cannot read, or two. RFC 5322 allows one, and readers differ in
+/// which of two they take: Dovecot the first, mail-parser the last. The
+/// arrival stands in then (see `dated` in the IMAP client).
+fn usable_date(message: &Message<'_>) -> Option<mail_parser::DateTime> {
+    if message
+        .headers()
+        .all(mail_parser::HeaderName::Date)
+        .nth(1)
+        .is_some()
+    {
+        return None;
+    }
+    message.date()
 }
 
 /// A row's `date` (UTC ISO 8601, see [`EmailSummary::date`]) in Unix
@@ -1396,6 +1412,31 @@ mod tests {
         assert_eq!(header_date_unix(b"Subject: no date\r\n\r\n"), None);
         assert_eq!(header_date_unix(b"\r\n"), None);
         assert_eq!(utc_iso_unix("Mon, 07 Dec"), None);
+    }
+
+    /// Two Date headers, which RFC 5322 does not allow, count as none.
+    /// Dovecot reads the first, mail-parser the last, and in a sent folder
+    /// the server counted such an email by the one while the cut took the
+    /// other. The arrival stands in, as for a message without one.
+    #[test]
+    fn two_date_headers_count_as_none() {
+        let two = b"Date: Wed, 18 Nov 2026 10:00:00 +0000\r\nDate: Sun, 22 Nov 2026 14:00:00 +0000\r\n\r\n";
+        assert_eq!(header_date_unix(two), None);
+        let mut raw = two.to_vec();
+        raw.splice(
+            0..0,
+            b"From: a@example.com\r\nSubject: x\r\n".iter().copied(),
+        );
+        raw.extend_from_slice(b"body\r\n");
+        let email = parse_email(1, "Sent", &raw, vec![]);
+        assert_eq!(email.date, None);
+        assert_eq!(email.date_original, None);
+        // One Date header, however placed, stays the date.
+        let one = b"From: a@example.com\r\nDate: Wed, 18 Nov 2026 10:00:00 +0000\r\nSubject: x\r\n\r\nbody\r\n";
+        assert_eq!(
+            parse_email(1, "Sent", one, vec![]).date.as_deref(),
+            Some("2026-11-18T10:00:00Z")
+        );
     }
 
     /// Absent rather than null, matching the full shape: a caller testing for

@@ -53,6 +53,10 @@ parameters alone.
   `Date` header, which the row shows as `date`, so those rows carry no
   `internal_date`. Every other folder keeps the arrival time. In the inbox
   a stranger writes the `Date` header.
+- **An email with two `Date` headers shows its arrival time as `date`**,
+  as one without a usable `Date` header does. RFC 5322 allows one, and
+  readers differ in which of two they take: Dovecot the first, the parser
+  of this server the last.
 - **A `replaces_uid` that names no draft is refused before anything is
   saved.** Until now the new version was saved and a warning said that the
   old one was gone, so with a draft Outlook had saved anew there were two.
@@ -111,8 +115,8 @@ three new parameters. A parameter was refused once. Revising a draft,
 Gemma passed `folder` to `draft_email`, called again without it in the
 same turn and got the request right.
 
-413 unit tests (410 in the library, three in the binary), 25 GreenMail
-integration tests and 94 checks in the MCP end-to-end script.
+417 unit tests (414 in the library, three in the binary), 26 GreenMail
+integration tests and 95 checks in the MCP end-to-end script.
 
 ## 3.2.9
 

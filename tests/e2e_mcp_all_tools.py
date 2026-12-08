@@ -376,6 +376,38 @@ _typ, _found = _other.uid("SEARCH", None, "HEADER", "Message-ID", "e2e-sent@exam
 for _uid in _found[0].split():
     _other.uid("STORE", _uid, "+FLAGS", "(\\Deleted)")
 _other.expunge()
+# With 50 matches and more, the emails a bound keeps in any case come from
+# one SEARCH more, by their Date header and their arrival alike, and only the
+# others have their header read: 60 sent and arrived ten days before the
+# bound, one sent ten minutes before it and one ten minutes after it.
+_bound = datetime.now().astimezone().replace(microsecond=0) - timedelta(hours=1)
+_band = [(f"old {i}", _bound - timedelta(days=10)) for i in range(60)]
+_band += [("near before", _bound - timedelta(minutes=10)), ("near after", _bound + timedelta(minutes=10))]
+for _name, _at in _band:
+    _other.append(
+        "Sent",
+        "(\\Seen)",
+        imaplib.Time2Internaldate(_at.timestamp()),
+        (
+            "From: test@localhost\r\nTo: kunde@example.com\r\n"
+            f"Date: {format_datetime(_at)}\r\nSubject: E2E band {_name}\r\n\r\nband\r\n"
+        ).encode(),
+    )
+band = call("search_emails", {"folder": "Sent", "subject": "E2E band", "before": _bound.isoformat(), "limit": 100})
+_band_subjects = [e["subject"] for e in band.get("emails", [])]
+ok(
+    "search in Sent with many matches: the far ones by one SEARCH more, the near ones by their header",
+    band.get("matched") == band.get("returned") == 61
+    and "E2E band near before" in _band_subjects
+    and "E2E band near after" not in _band_subjects
+    and band.get("has_more") is False,
+    str({k: band.get(k) for k in ("matched", "returned", "has_more")}) + str(_band_subjects[:3]),
+)
+_other.select("Sent")
+_typ, _found = _other.uid("SEARCH", None, "SUBJECT", '"E2E band"')
+for _uid in _found[0].split():
+    _other.uid("STORE", _uid, "+FLAGS", "(\\Deleted)")
+_other.expunge()
 _other.logout()
 
 # --- 7 draft_email (with attachment) ---

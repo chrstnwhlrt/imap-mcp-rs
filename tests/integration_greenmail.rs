@@ -1328,3 +1328,90 @@ async fn a_date_header_bound_cuts_at_when_an_email_was_sent() {
     let _ = client.delete_draft(&[uid]).await;
     client.disconnect().await;
 }
+
+/// With 50 matches and more a search in a sent folder first asks the server
+/// for the emails a bound keeps in any case, by their Date header and their
+/// arrival alike. The probes here arrive now, so none of them is among those
+/// and every header is read: `GreenMail` takes the keys, and the result is the
+/// one reading every header gives, the old emails and the near one sent
+/// before the bound, not the one sent after it. Emails that arrived long
+/// ago, which the keys do find, are a check of the end-to-end script.
+#[tokio::test]
+#[ignore = "requires GreenMail via ./test-server.sh"]
+async fn a_bound_in_a_sent_folder_with_many_matches_cuts_as_reading_every_header() {
+    let _serial = serial().await;
+    let mut client = connected().await;
+    let drafts = client
+        .detect_drafts_folder()
+        .await
+        .expect("drafts detection failed")
+        .expect("no Drafts folder on the test server");
+
+    let tag = uuid::Uuid::new_v4().simple().to_string();
+    let now = jiff::Timestamp::now();
+    let mut probes: Vec<(String, jiff::Timestamp)> = (0..60)
+        .map(|i| {
+            (
+                format!("old-{i}"),
+                now - jiff::SignedDuration::from_hours(240),
+            )
+        })
+        .collect();
+    probes.push((
+        "near-before".to_string(),
+        now - jiff::SignedDuration::from_mins(10),
+    ));
+    probes.push((
+        "near-after".to_string(),
+        now + jiff::SignedDuration::from_mins(10),
+    ));
+    let mut uids = std::collections::HashMap::new();
+    for (name, at) in &probes {
+        let date = at
+            .to_zoned_datetime(jiff::tz::TimeZone::UTC)
+            .strftime("%a, %d %b %Y %H:%M:%S +0000")
+            .to_string();
+        let uid = client
+            .save_draft(
+                format!(
+                    "From: test@localhost\r\nTo: kunde@example.com\r\nDate: {date}\r\n\
+                     Message-ID: <{tag}-{name}@band>\r\nSubject: Band {tag} {name}\r\n\r\nbody\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .expect("saving a probe failed")
+            .expect("no UID for a probe with a Message-ID");
+        uids.insert(name.clone(), uid);
+    }
+
+    let widened = (now + jiff::SignedDuration::from_hours(48))
+        .to_zoned_datetime(jiff::tz::TimeZone::UTC)
+        .strftime("%d-%b-%Y")
+        .to_string();
+    let criteria = format!("SENTBEFORE {widened} SUBJECT \"Band {tag}\"");
+    let filter = PostFetchFilter {
+        internal_before_unix: Some(now.as_second()),
+        ..PostFetchFilter::default()
+    }
+    .by_date_header();
+    let (rows, matched) = client
+        .search_emails(&drafts, &criteria, 100, 0, &filter)
+        .await
+        .expect("search failed");
+    let found: std::collections::HashSet<u32> = rows.iter().map(|r| r.uid).collect();
+    assert_eq!(
+        matched, 61,
+        "the 60 old ones and the one sent before the bound"
+    );
+    assert!(found.contains(&uids["near-before"]), "{found:?}");
+    assert!(!found.contains(&uids["near-after"]), "{found:?}");
+    assert!(
+        (0..60).all(|i| found.contains(&uids[&format!("old-{i}")])),
+        "{found:?}"
+    );
+
+    let all: Vec<u32> = uids.values().copied().collect();
+    let _ = client.delete_draft(&all).await;
+    client.disconnect().await;
+}
