@@ -1950,10 +1950,14 @@ async fn scan_folder(
     let mut seen: HashSet<u32> = HashSet::new();
     let mut read: u32 = 0;
     let candidates = loop {
-        let (rows, candidates) = client
+        let (mut rows, candidates) = client
             .search_emails(folder, criteria, SCAN_BATCH, read, post)
             .await?;
         read = read.saturating_add(SCAN_BATCH).min(candidates);
+        // Newest first, as the candidates are paged: the server answers a
+        // FETCH in its own order, the oldest first, and the page took the
+        // oldest matches of the batch.
+        rows.sort_unstable_by_key(|row| std::cmp::Reverse(row.uid));
         kept.extend(
             rows.into_iter()
                 .filter(|row| seen.insert(row.uid) && filter.matches(row)),

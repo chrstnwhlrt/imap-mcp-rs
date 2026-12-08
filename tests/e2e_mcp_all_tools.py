@@ -775,10 +775,12 @@ scan2 = call("search_emails", {**_scan, "limit": 2})
 scan10 = call("search_emails", {**_scan, "limit": 10})
 scan_off = call("search_emails", {**_scan, "limit": 2, "offset": 2})
 ok(
-    "search_emails with a client-side filter: the page filled past non-matching candidates",
+    "search_emails with a client-side filter: the page filled past non-matching candidates, newest first",
     scan2.get("returned") == 2 and scan2.get("matched") == 3 and scan2.get("has_more") is True
-    and all(e.get("has_attachments") for e in scan2.get("emails", [])),
-    str({k: scan2.get(k) for k in ("matched", "returned", "has_more", "error")}),
+    and sorted(e.get("subject") for e in scan2.get("emails", [])) == ["E2E scan file 1", "E2E scan file 2"]
+    and [e.get("subject") for e in scan_off.get("emails", [])] == ["E2E scan file 0"],
+    str({k: scan2.get(k) for k in ("matched", "returned", "has_more", "error")})
+    + str([e.get("subject") for e in scan2.get("emails", [])]),
 )
 ok(
     "search_emails with a client-side filter: matched exact once every candidate is read",
