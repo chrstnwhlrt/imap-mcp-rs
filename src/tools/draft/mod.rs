@@ -1160,8 +1160,9 @@ pub async fn delete_draft(server: &ImapMcpServer, req: DeleteDraftRequest) -> To
 /// otherwise its `From`. Ignoring `Reply-To` sent replies to a `noreply@`
 /// sender instead of the service desk the mail named. An email of the
 /// user's own (its `From` is `from`) is answered to those it went to, its
-/// `To` without the user, as mail programs answer one: built from its
-/// `From`, a reply to the user's own sent email went to the user alone.
+/// `To` without the user, as Gmail answers one. Built from its `From`, as
+/// classic Outlook does, a follow-up to the user's own sent email went to
+/// the user alone and had to be readdressed by hand.
 ///
 /// In reply-all, the user's own `from` address is excluded (no self-addressed
 /// drafts) and entries without an address (a bare group name, a display name
@@ -2481,8 +2482,8 @@ mod tests {
         assert_eq!(refs, "References: <m1@example.com> <m2@example.com>");
     }
 
-    /// An email of the user's own is answered to those it went to, as mail
-    /// programs do; reply-all adds its copy. One the user sent only to
+    /// An email of the user's own is answered to those it went to, as Gmail
+    /// does; reply-all adds its copy. One the user sent only to
     /// themselves still goes to the user.
     #[test]
     fn a_reply_to_an_email_of_the_users_own_goes_to_its_recipients() {
