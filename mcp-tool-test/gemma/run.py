@@ -42,10 +42,11 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 WORK = HERE / "work"
 WORLD = Path(os.environ.get("IMAP_WORLD") or HERE)
-OTOMO = Path(os.environ.get("OTOMO_DIR") or WORLD.parents[2] / "otomo")
+# Both next to this repository, wherever IMAP_WORLD puts the world.
+OTOMO = Path(os.environ.get("OTOMO_DIR") or HERE.parents[2] / "otomo")
 SERVER = "mail"
 IDENTITY = os.environ.get("OTOMO_IDENTITY") or "Christian"
-BINARY = str(WORLD.parents[1] / "target" / "release" / "imap-mcp-rs")
+BINARY = str(HERE.parents[1] / "target" / "release" / "imap-mcp-rs")
 
 
 def free_port():
@@ -228,7 +229,8 @@ def ask(tag, cases, runs, texts, binary=BINARY, server_args=()):
 
 def pools(catalogue):
     return {"cases": catalogue.CASES, "held": catalogue.HELD, "fresh": catalogue.FRESH, "extra": catalogue.EXTRA,
-            "nurlesen": catalogue.NUR_LESEN, "freshnurlesen": catalogue.FRESH_NUR_LESEN, "km": catalogue.KM}
+            "nurlesen": catalogue.NUR_LESEN, "freshnurlesen": catalogue.FRESH_NUR_LESEN, "km": catalogue.KM,
+            "nachtrag": catalogue.NACHTRAG}
 
 
 def score(tag, only=""):
@@ -296,7 +298,8 @@ def main():
     p.add_argument("--only", default="")
     p.add_argument("--texts")
     p.add_argument("--judge", action="store_true")
-    p.add_argument("--set", choices=["cases", "held", "fresh", "extra", "nurlesen", "freshnurlesen", "km"], default="cases",
+    p.add_argument("--set", choices=["cases", "held", "fresh", "extra", "nurlesen", "freshnurlesen", "km", "nachtrag"],
+                   default="cases",
                    help="the set of requests to ask")
     p.add_argument("--binary", default=BINARY, help="the imap-mcp-rs to measure (default: this repository's release build)")
     p.add_argument("--server-arg", action="append", default=[], help="an argument for the server")

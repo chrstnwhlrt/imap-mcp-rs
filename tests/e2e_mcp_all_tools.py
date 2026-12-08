@@ -28,6 +28,7 @@ import atexit
 import imaplib
 import json
 import os
+import re
 import shutil
 import ssl
 import subprocess
@@ -371,6 +372,16 @@ ok(
     [e["subject"] for e in everywhere.get("emails", [])] == ["E2E sent probe"],
     str(everywhere)[:300],
 )
+# A reply to an email of the user's own goes to those it went to, as Gmail
+# answers one: built from its From, it went to the user alone.
+_sent_uid = (in_sent.get("emails") or [{}])[0].get("uid", 0)
+own_reply = call("draft_reply", {"folder": "Sent", "uid": _sent_uid, "body": "Nachtrag"})
+ok(
+    "draft_reply to an email of the user's own: to its recipients",
+    own_reply.get("to") == ["kunde@example.com"] and own_reply.get("cc") == [],
+    str({k: own_reply.get(k) for k in ("to", "cc", "error")}),
+)
+call("delete_draft", {"uids": [own_reply.get("uid", 0)]})
 _other.select("Sent")
 _typ, _found = _other.uid("SEARCH", None, "HEADER", "Message-ID", "e2e-sent@example.com")
 for _uid in _found[0].split():
@@ -625,8 +636,31 @@ ok(
     and r_more.get("cc") == ["carol@example.com", "dave@example.com"],
     str({k: r_more.get(k) for k in ("to", "cc", "error")}),
 )
+# Outlook saves a draft the user edited under a new uid, here with the
+# subject changed. A revision keeps that subject: built from the email it
+# answers, the user's subject was gone.
+_other = imaplib.IMAP4_SSL("127.0.0.1", 3993, ssl_context=_ctx)
+_other.login("test", "password")
+_other.select(drafts_folder)
+_typ, _data = _other.uid("FETCH", str(r_more.get("uid", 0)), "(BODY.PEEK[])")
+_raw = next((part[1] for part in _data if isinstance(part, tuple)), b"")
+_edited = re.sub(rb"(?m)^Subject: [^\r\n]*", b"Subject: Re: E2E reply all (urgent)", _raw, count=1)
+_other.append(drafts_folder, "(\\Draft \\Seen)", None, _edited)
+_other.uid("STORE", str(r_more.get("uid", 0)), "+FLAGS", "(\\Deleted)")
+_other.uid("EXPUNGE", str(r_more.get("uid", 0)))
+_typ, _hits = _other.uid("SEARCH", None, "HEADER", "Message-ID", r_more.get("message_id", "").strip("<>"))
+_edited_uid = int((_hits[0] or b"0").split()[-1])
+_other.logout()
+r_subj = call("draft_reply", {**reply_args, "body": "An alle, dringend", "replaces_uid": _edited_uid})
+ok(
+    "draft_reply revision: the subject the user changed in the mail program stays",
+    r_subj.get("subject") == "Re: E2E reply all (urgent)"
+    and r_subj.get("to") == ["alice@example.com", "bob@example.com"]
+    and r_subj.get("replaced_uid") == _edited_uid,
+    str({k: r_subj.get(k) for k in ("subject", "to", "replaced_uid", "error")}),
+)
 r_narrow = call(
-    "draft_reply", {**reply_args, "body": "Nur an Alice", "reply_all": False, "replaces_uid": r_more.get("uid", 0)}
+    "draft_reply", {**reply_args, "body": "Nur an Alice", "reply_all": False, "replaces_uid": r_subj.get("uid", 0)}
 )
 ok(
     "draft_reply revision with reply_all false: built anew, to the sender alone",
@@ -674,7 +708,7 @@ ok(
     str(by_id)[:300],
 )
 # A search for one email (message_id) over every folder ends at the first
-# folder that has it, and INBOX, the drafts and the sent folder come first.
+# folder that has it, and the drafts, the sent folder and INBOX come first.
 # A copy of the draft in another folder is then not searched: the row is the
 # draft's own and matched counts it alone. An email in a later folder is
 # still found.
@@ -696,13 +730,105 @@ ok(
     [e["folder"] for e in later.get("emails", [])] == ["Steuer"] and later.get("matched") == 1,
     str(later)[:300],
 )
+# A search of every folder counts an email in two folders once: the copy
+# the dedup drops was counted in its folder too, and matched 2 beside the
+# one row made has_more true for an email that was not there.
+_other = imaplib.IMAP4_SSL("127.0.0.1", 3993, ssl_context=_ctx)
+_other.login("test", "password")
+_probe = (
+    "From: Alice <alice@example.com>\r\nTo: test@localhost\r\n"
+    "Message-ID: <e2e-twin-probe@example.com>\r\nSubject: E2E twin probe\r\n\r\nzweimal\r\n"
+).encode()
+for _box in ("INBOX", "B&APw-cher"):
+    _other.append(_box, None, None, _probe)
+_other.logout()
+twice = call("search_emails", {"subject": "E2E twin probe"})
+ok(
+    "search_emails over every folder: an email in two folders counts once",
+    twice.get("returned") == 1 and twice.get("matched") == 1 and twice.get("has_more") is False,
+    str({k: twice.get(k) for k in ("matched", "returned", "has_more", "error")}),
+)
+# A filter the server cannot judge (attachments here, a term outside ASCII on
+# Outlook 365) reads the candidates until the page is full: judging only the
+# newest `limit` candidates left the page empty where they did not match. The
+# three older emails have a file, the five newest none.
+_other = imaplib.IMAP4_SSL("127.0.0.1", 3993, ssl_context=_ctx)
+_other.login("test", "password")
+for _n in range(3):
+    _other.append("B&APw-cher", None, None, (
+        "From: Alice <alice@example.com>\r\nTo: test@localhost\r\n"
+        f"Message-ID: <e2e-scan-file-{_n}@example.com>\r\nSubject: E2E scan file {_n}\r\n"
+        "MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"b\"\r\n\r\n"
+        "--b\r\nContent-Type: text/plain\r\n\r\nmit Anhang\r\n"
+        "--b\r\nContent-Type: application/pdf; name=\"r.pdf\"\r\n"
+        "Content-Disposition: attachment; filename=\"r.pdf\"\r\n"
+        "Content-Transfer-Encoding: base64\r\n\r\nJVBERi0xLjQK\r\n--b--\r\n"
+    ).encode())
+for _n in range(5):
+    _other.append("B&APw-cher", None, None, (
+        "From: Alice <alice@example.com>\r\nTo: test@localhost\r\n"
+        f"Message-ID: <e2e-scan-plain-{_n}@example.com>\r\nSubject: E2E scan plain {_n}\r\n\r\nohne Anhang\r\n"
+    ).encode())
+_other.logout()
+# A date two days back: the server compares days in its own zone (GreenMail
+# runs in UTC), so around midnight today's local date can still lie ahead of
+# the day the emails just stored arrived on there.
+_scan = {"folder": "Bücher", "has_attachments": True,
+         "since": (datetime.now() - timedelta(days=2)).date().isoformat()}
+scan2 = call("search_emails", {**_scan, "limit": 2})
+scan10 = call("search_emails", {**_scan, "limit": 10})
+scan_off = call("search_emails", {**_scan, "limit": 2, "offset": 2})
+ok(
+    "search_emails with a client-side filter: the page filled past non-matching candidates, newest first",
+    scan2.get("returned") == 2 and scan2.get("matched") == 3 and scan2.get("has_more") is True
+    and sorted(e.get("subject") for e in scan2.get("emails", [])) == ["E2E scan file 1", "E2E scan file 2"]
+    and [e.get("subject") for e in scan_off.get("emails", [])] == ["E2E scan file 0"],
+    str({k: scan2.get(k) for k in ("matched", "returned", "has_more", "error")})
+    + str([e.get("subject") for e in scan2.get("emails", [])]),
+)
+ok(
+    "search_emails with a client-side filter: matched exact once every candidate is read",
+    scan10.get("returned") == 3 and scan10.get("matched") == 3 and scan10.get("has_more") is False
+    and scan_off.get("returned") == 1 and scan_off.get("has_more") is False,
+    str({k: scan10.get(k) for k in ("matched", "returned", "has_more")})
+    + str({k: scan_off.get(k) for k in ("matched", "returned", "has_more")}),
+)
+# Over every folder the filtered rows of each folder are deduplicated, and the
+# copy of one in INBOX is not counted twice; by message_id the search ends in
+# the first folder with a match, INBOX before Bücher.
 _other = imaplib.IMAP4_SSL("127.0.0.1", 3993, ssl_context=_ctx)
 _other.login("test", "password")
 _other.select("B&APw-cher")
-_typ, _hits = _other.uid("SEARCH", None, "HEADER", "Message-ID", r_bcc3["message_id"].strip("<>"))
-for _uid in (_hits[0] or b"").split():
-    _other.uid("STORE", _uid, "+FLAGS", "(\\Deleted)")
-_other.expunge()
+_typ, _hits = _other.uid("SEARCH", None, "HEADER", "Message-ID", "e2e-scan-file-2@example.com")
+_other.uid("COPY", (_hits[0] or b"0").split()[-1].decode(), "INBOX")
+_other.logout()
+everywhere_scan = call("search_emails", {"subject": "E2E scan file", "has_attachments": True, "since": _scan["since"]})
+ok(
+    "search_emails over every folder with a client-side filter: a copy in INBOX counted once",
+    sorted(e.get("subject") for e in everywhere_scan.get("emails", [])) == ["E2E scan file 0", "E2E scan file 1", "E2E scan file 2"]
+    and everywhere_scan.get("matched") == 3 and everywhere_scan.get("has_more") is False,
+    str({k: everywhere_scan.get(k) for k in ("matched", "returned", "has_more", "error")}),
+)
+by_id_scan = call("search_emails", {"message_id": "<e2e-scan-file-2@example.com>", "has_attachments": True, "since": _scan["since"]})
+ok(
+    "search_emails by message_id with a client-side filter: ends in INBOX, the first folder with it",
+    [e.get("folder") for e in by_id_scan.get("emails", [])] == ["INBOX"] and by_id_scan.get("matched") == 1,
+    str({k: by_id_scan.get(k) for k in ("matched", "returned", "error")}) + str([e.get("folder") for e in by_id_scan.get("emails", [])]),
+)
+_other = imaplib.IMAP4_SSL("127.0.0.1", 3993, ssl_context=_ctx)
+_other.login("test", "password")
+for _box, _mid in (
+    ("B&APw-cher", r_bcc3["message_id"]),
+    ("B&APw-cher", "<e2e-twin-probe@example.com>"),
+    ("INBOX", "<e2e-twin-probe@example.com>"),
+    ("B&APw-cher", "e2e-scan-"),
+    ("INBOX", "e2e-scan-"),
+):
+    _other.select(_box)
+    _typ, _hits = _other.uid("SEARCH", None, "HEADER", "Message-ID", _mid.strip("<>"))
+    for _uid in (_hits[0] or b"").split():
+        _other.uid("STORE", _uid, "+FLAGS", "(\\Deleted)")
+        _other.uid("EXPUNGE", _uid)
 _other.logout()
 compact_drafts = call("list_drafts", {"compact": True})
 c_row = next((d for d in compact_drafts.get("drafts", []) if d.get("uid") == r_bcc3["uid"]), {})

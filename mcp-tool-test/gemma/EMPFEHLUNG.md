@@ -64,6 +64,20 @@ Bei zwei oder drei Läufen fielen "Markier die Rechnung von den Stadtwerken als 
 
 Zur Bestätigung lief 3.1.0 aus dem nix profile je einmal. Gemma kam im Katalog auf 32/33, einmal führte sie "Markier die Mail von Amazon wieder als ungelesen" nicht aus. Bei `NUR_LESEN` kam sie auf 13/14, die eine Lücke ist wieder "Muss ich am Samstag mit irgendwelchen Ausfällen rechnen?" mit der Gegenfrage nach dem Ort. Claude kam auf 28/28 und 11/11. Otomo läuft seit dem 10.11.2026 um 03:13 Uhr mit 3.1.0.
 
+## Die Beschreibung von draft_reply (3.3.3)
+
+Seit 3.3.3 geht eine Antwort auf eine eigene gesendete Mail an deren Empfänger, vorher ging sie an den Nutzer selbst. Die Beschreibung von `draft_reply` sagte weiter, die Antwort gehe an den Absender. Am 08.12.2026 lief dazu ein A/B gegen dasselbe Binary, der neue Text per `textproxy.py` mit `texts/reply-own.json`:
+
+| Messung | alter Text | neuer Text |
+|---|---|---|
+| Gemma, Katalog (33 Bitten, 3 Läufe) | 92/99 | 92/99 |
+| davon Entwürfe | 14/18 | 14/18 |
+| Gemma, `NACHTRAG` (2 Bitten, 4 Läufe) | 0/8 | 0/8 |
+| Claude, `NACHTRAG` (2 Bitten, 2 Läufe) | 4/4 | 4/4 |
+| Claude, Entwurfsbitten des Katalogs (5 Bitten) | | 5/5 |
+
+Im Katalog kippten zwei Fälle, je einer in jede Richtung, beide ohne Bezug zu `draft_reply`. Auf die eigene Mail antwortete Gemma in keinem Lauf. Bei Jonas schrieb Gemma jedes Mal eine neue Mail. Bei Mama fand Gemma mit dem alten Text die Mail dreimal nicht und fragte nach dem Betreff, mit dem neuen schrieb Gemma dreimal eine neue Mail und antwortete einmal auf Mamas Mail im Posteingang. Claude antwortete mit beiden Texten bei Mama auf die eigene gesendete Mail und bei Jonas auf seine letzte Mail. Der neue Text wurde übernommen, weil er keinem der beiden Modelle schadet und die Beschreibung damit wieder stimmt.
+
 ## Was gewirkt hat
 
 1. **Die Zeile des Torwächters.** Otomo fragt vor jeder Antwort Gemma selbst, ob die Bitte ein Werkzeug braucht, und zeigt ihr dafür von jedem Werkzeug nur den Namen und die ersten 140 Zeichen der Beschreibung. Die alten Beschreibungen begannen mit Technik ("Search emails by combinable criteria ..."). Bei "Was schreibt Mama?", "Wann kommt mein Paket?" oder "Antworte Mama: ..." sagte der Torwächter deshalb nein und Gemma antwortete, ohne nachzusehen. Die Beschreibungen in `voice` beginnen mit dem, was der Nutzer davon hat, und nennen in den ersten 140 Zeichen Inhalte wie Rechnungen, Pakete und Termine. Ohne die neuen Beschreibungen fiel "Wann kommt mein Paket?" wieder auf 0/2.

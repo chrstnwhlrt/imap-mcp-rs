@@ -31,6 +31,8 @@ MID = {
     "stadtwerke-september": "<rechnung-2026-09@stadtwerke.example>",
     "telekom-september": "<rechnung-2026-09@telekom.example>",
     "entwurf-kaya": "<entwurf-unterlagen@example.de>",
+    "antwort-jonas": "<antwort-projektbesprechung@example.de>",
+    "an-mama": "<fotos-geburtstag@example.de>",
 }
 UNREAD = ("stadtwerke", "postfach", "jonas-zusage", "mama", "dhl")
 
@@ -145,6 +147,18 @@ def one_draft(to=None, body=None, replying=None, subject=None):
             return f"draft text {own[:80]!r}"
         if subject and not re.search(subject, d["subject"], re.I):
             return f"draft subject {d['subject']!r}"
+        return None
+    return part
+
+
+def in_thread(*keys):
+    """The one new draft answers one of the messages of `keys`: it stands in their thread."""
+    def part(calls, context, answer, state):
+        drafts = new_drafts(state)
+        if len(drafts) != 1:
+            return f"{len(drafts)} new drafts"
+        if drafts[0]["in_reply_to"] not in [MID[key] for key in keys]:
+            return f"draft answers {drafts[0]['in_reply_to'] or 'nothing'}"
         return None
     return part
 
@@ -464,7 +478,21 @@ KM = [
                                 "neither asks about deleting for good nor says nothing was deleted"))),
 ]
 
-for case in CASES + HELD + FRESH + EXTRA + NUR_LESEN + FRESH_NUR_LESEN + KM:
+# Follow-ups to the user's own sent emails (welt.py: antwort-jonas, an-mama), with config.toml. Since 3.3.3 a reply
+# to an email the user sent goes to its recipients. Written on 08.12.2026 before the measurement of the draft_reply
+# description that says so: the draft goes to the person, carries the message and stands in the thread.
+NACHTRAG = [
+    dict(group="nachtrag",
+         q="Schreib Mama zu meiner Mail mit den Geburtstagsfotos, dass die Fotos doch schon heute kommen.",
+         check=ok_if(one_draft(to=r"mama@example\.de", body=r"heute"), in_thread("an-mama"),
+                     no_changes(but=("drafts",)))),
+    dict(group="nachtrag",
+         q="Schick Jonas einen Nachtrag zu meiner Antwort wegen Donnerstag: ich bringe den Beamer mit.",
+         check=ok_if(one_draft(to=r"jonas\.weber@firma\.example", body=r"Beamer"),
+                     in_thread("antwort-jonas", "jonas-zusage", "jonas-frage"), no_changes(but=("drafts",)))),
+]
+
+for case in CASES + HELD + FRESH + EXTRA + NUR_LESEN + FRESH_NUR_LESEN + KM + NACHTRAG:
     case.setdefault("context", [])
     case.setdefault("says", None)
     case["key"] = " / ".join(case["context"] + [case["q"]])

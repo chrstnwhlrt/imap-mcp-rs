@@ -68,6 +68,14 @@ if git rev-parse "v$VERSION" >/dev/null 2>&1; then
     error "Tag v$VERSION already exists."
     exit 1
 fi
+# The release commit and its tag belong on main, which the push at the end
+# sends. Made on another branch, the tag would point off main and stay
+# behind, and main would go out without the new version.
+BRANCH=$(git rev-parse --abbrev-ref HEAD)
+if [ "$BRANCH" != "main" ]; then
+    error "Releases are made from main, not from '$BRANCH'."
+    exit 1
+fi
 if ! git diff-index --quiet HEAD --; then
     error "Working directory is not clean. Commit or stash your changes first."
     git status --short

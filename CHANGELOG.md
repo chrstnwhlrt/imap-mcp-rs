@@ -3,6 +3,71 @@
 Notable changes per release. Versions follow [semantic versioning](https://semver.org):
 the MCP tool surface and the config format are the public API.
 
+## 3.3.3
+
+A search with a filter the server cannot judge reads on until the page is
+full, an email in two folders counts once, a revision of a reply keeps the
+subject the user gave it, and a reply to an email of the user's own goes to
+those it went to. `initialize` and `server/discover` are byte for byte those
+of 3.3.2 apart from the version. `tools/list` differs by the description of
+`draft_reply` alone.
+
+### Changed
+
+- **A reply to an email of the user's own goes to those it went to.**
+  `draft_reply` addressed a reply to the sender of the email it answers, so
+  a reply to the user's own sent email went to the user alone, as in classic
+  Outlook. A draft written for the user is then a follow-up to those the
+  email went to: addressed to the user, it had to be readdressed by hand,
+  and written as a new email instead it lacks the threading headers and
+  the quote. It now goes to the email's `To` without the user, as in Gmail,
+  and reply-all adds its `Cc`. An email the user sent only to themselves
+  still goes to the user.
+- **The description of `draft_reply` says so.** It said that the reply goes
+  to the sender, for the user's own email the user. It now reads "the reply
+  goes to its sender (to its recipients if the user sent it)". Gemma 4 E4B
+  measured through Otomo, three runs each, got 92 of 99 requests of the
+  catalogue right with either text, 14 of 18 drafts among them. Two
+  requests written for this, follow-ups to emails the user sent, came to 0
+  of 8 either way: in no run did Gemma answer the user's own email. Claude
+  got all four follow-ups right with either text, each in its thread, and
+  the five drafting requests of the catalogue with the new one.
+
+### Fixed
+
+- **A search of every folder counted an email in two folders twice.** The
+  copy the dedup dropped was still in `matched`: on Gmail, where an email of
+  INBOX is in All Mail as well, a search that found one email said
+  `matched: 2` and `has_more: true` beside its one row, and the description
+  tells a model to narrow the search then, for an email that was not there.
+  `matched` now leaves out the copies the search read. Copies among the
+  matches it did not read stay in the count, which remains an upper bound.
+- **A revision of a reply lost a subject the user had changed.** `draft_reply`
+  took the subject from the email it answers, also with `replaces_uid`, and
+  has no parameter for it, so the subject the user had given the draft in
+  the mail program was gone after the next revision. A revision now keeps
+  the subject of the draft it replaces where that draft answers the same
+  email, whatever `reply_all` says.
+- **A search with a filter the server cannot judge judged only the first
+  page.** Attachments, and on Outlook 365 terms outside ASCII, are matched
+  on the fetched rows, and only the newest `limit` candidates were fetched:
+  `text: "Grüße"` over seven days of an Exchange INBOX found nothing with
+  `limit` 5, the "No match" hint included, and 32 emails with `limit` 200,
+  while `has_more` stayed true after every candidate was read. The
+  candidates are now read in batches until the page is full, at most 500
+  per folder, and `offset` skips matches. `matched` counts what passed plus
+  the candidates not read, so it is exact once all of them are read.
+- The Gemma kit's proxy broke off at the first empty search or missing
+  folder with the text variants that emulate the newest emails or the
+  folder list there (15 of them, v3c among them). It looked for `welt.py`
+  in the folder Otomo starts it in and now takes its own folder unless
+  `IMAP_WORLD` names another. `run.py` likewise takes its default binary
+  and Otomo's checkout from its own folder, as its help says, not from
+  `IMAP_WORLD`.
+
+424 unit tests (421 in the library, three in the binary), 26 GreenMail
+integration tests and 108 checks in the MCP end-to-end script.
+
 ## 3.3.2
 
 A search by `message_id` without `folder` ends at the first folder that has

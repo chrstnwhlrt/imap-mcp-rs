@@ -761,11 +761,13 @@ pub async fn draft_reply(server: &ImapMcpServer, req: DraftReplyRequest) -> Tool
         }
     };
 
-    let subject_raw = if has_reply_prefix(&original.subject) {
-        original.subject.clone()
-    } else {
-        format!("{}{}", acct.locale.reply_prefix(), original.subject)
-    };
+    let subject_raw = kept_reply_subject(old.as_ref(), &original).unwrap_or_else(|| {
+        if has_reply_prefix(&original.subject) {
+            original.subject.clone()
+        } else {
+            format!("{}{}", acct.locale.reply_prefix(), original.subject)
+        }
+    });
     let subject = sanitize_header_value(&subject_raw);
 
     // Attachments are read BEFORE the bodies: inline images have to be known
@@ -1156,7 +1158,11 @@ pub async fn delete_draft(server: &ImapMcpServer, req: DeleteDraftRequest) -> To
 /// The reply goes where the sender asks replies to go: the `Reply-To`
 /// addresses when the original names any, as every mail client reads it,
 /// otherwise its `From`. Ignoring `Reply-To` sent replies to a `noreply@`
-/// sender instead of the service desk the mail named.
+/// sender instead of the service desk the mail named. An email of the
+/// user's own (its `From` is `from`) is answered to those it went to, its
+/// `To` without the user, as Gmail answers one. Built from its `From`, as
+/// classic Outlook does, a follow-up to the user's own sent email went to
+/// the user alone and had to be readdressed by hand.
 ///
 /// In reply-all, the user's own `from` address is excluded (no self-addressed
 /// drafts) and entries without an address (a bare group name, a display name
@@ -1175,13 +1181,24 @@ fn build_reply_recipients(
         .iter()
         .filter(|a| !a.address.is_empty())
         .collect();
-    let primary = if named.is_empty() {
+    let own = original
+        .from
+        .as_ref()
+        .is_some_and(|a| a.address.eq_ignore_ascii_case(from));
+    let recipients: Vec<&crate::email::EmailAddress> = original
+        .to
+        .iter()
+        .filter(|a| !a.address.is_empty() && !a.address.eq_ignore_ascii_case(from))
+        .collect();
+    let primary = if !named.is_empty() {
+        named
+    } else if own && !recipients.is_empty() {
+        recipients
+    } else {
         match original.from.as_ref() {
             Some(a) if !a.address.is_empty() => vec![a],
             _ => return Err("Cannot reply: original email has no sender address"),
         }
-    } else {
-        named
     };
 
     let mut seen = std::collections::HashSet::new();
@@ -1248,6 +1265,17 @@ fn kept_reply_recipients(
             .cloned(),
     );
     Some((to, cc))
+}
+
+/// The subject of a reply's revision: that of the draft it replaces, where
+/// that draft answers the same email and has one. A reply takes its subject
+/// from the email it answers, and `draft_reply` has no parameter for it, so
+/// a subject the user changed in the mail program was gone after the next
+/// revision. `None` where the reply builds it from the email it answers.
+fn kept_reply_subject(old: Option<&Revision>, original: &EmailFull) -> Option<String> {
+    let old = old?;
+    let same_email = old.in_reply_to.is_some() && old.in_reply_to == original.message_id;
+    (same_email && !old.subject.trim().is_empty()).then(|| old.subject.clone())
 }
 
 /// A draft recipient: optional display name + address, both already
@@ -2454,6 +2482,39 @@ mod tests {
         assert_eq!(refs, "References: <m1@example.com> <m2@example.com>");
     }
 
+    /// An email of the user's own is answered to those it went to, as Gmail
+    /// does; reply-all adds its copy. One the user sent only to
+    /// themselves still goes to the user.
+    #[test]
+    fn a_reply_to_an_email_of_the_users_own_goes_to_its_recipients() {
+        let original = email(
+            "Angebot",
+            Some("ME@example.com"),
+            vec!["kunde@example.com", "me@example.com", "chef@example.com"],
+            vec!["carol@example.com", "me@example.com"],
+        );
+        let (to, cc) = build_reply_recipients(&original, false, "me@example.com", vec![]).unwrap();
+        assert_eq!(
+            addresses_only(&to),
+            ["kunde@example.com", "chef@example.com"]
+        );
+        assert_eq!(cc, vec![]);
+        let (to, cc) = build_reply_recipients(&original, true, "me@example.com", vec![]).unwrap();
+        assert_eq!(
+            addresses_only(&to),
+            ["kunde@example.com", "chef@example.com"]
+        );
+        assert_eq!(addresses_only(&cc), ["carol@example.com"]);
+        let to_self = email(
+            "Notiz",
+            Some("me@example.com"),
+            vec!["me@example.com"],
+            vec![],
+        );
+        let (to, _) = build_reply_recipients(&to_self, false, "me@example.com", vec![]).unwrap();
+        assert_eq!(addresses_only(&to), ["me@example.com"]);
+    }
+
     #[test]
     fn build_reply_recipients_no_sender_errors() {
         let original = email("Test", None, vec!["me@example.com"], vec![]);
@@ -2574,9 +2635,32 @@ mod tests {
             assert!(kept_reply_recipients(Some(&other), &original, None, &[]).is_none());
         }
         // An original without a Message-ID: nothing says the draft answers it.
-        let mut anonymous = original;
+        let mut anonymous = original.clone();
         anonymous.message_id = None;
         assert!(kept_reply_recipients(Some(&everyone), &anonymous, None, &[]).is_none());
+
+        // The subject the user gave the draft stays, whatever reply_all
+        // says, as long as the draft answers the same email.
+        let edited = Revision {
+            subject: "AW: Angebot (dringend)".into(),
+            ..draft(Some("<o1@example.com>"), &["bob@example.com"])
+        };
+        assert_eq!(
+            kept_reply_subject(Some(&edited), &original).as_deref(),
+            Some("AW: Angebot (dringend)")
+        );
+        for other in [
+            draft(Some("<x@example.com>"), &["bob@example.com"]),
+            draft(None, &["bob@example.com"]),
+            Revision {
+                subject: "  ".into(),
+                ..draft(Some("<o1@example.com>"), &["bob@example.com"])
+            },
+        ] {
+            assert!(kept_reply_subject(Some(&other), &original).is_none());
+        }
+        assert!(kept_reply_subject(None, &original).is_none());
+        assert!(kept_reply_subject(Some(&edited), &anonymous).is_none());
     }
 
     /// A `replaces_uid` that turns out to be the UID the new draft was saved

@@ -575,7 +575,7 @@ impl ImapMcpServer {
     }
 
     #[tool(
-        description = "Answer someone who wrote to the user: a reply to one of the user's emails, saved as a draft for the user to send; nothing is sent. Pass the folder and uid of the email (find it with search_emails, from: the sender); the reply goes to its sender and quotes it.",
+        description = "Answer someone who wrote to the user: a reply to one of the user's emails, saved as a draft for the user to send; nothing is sent. Pass the folder and uid of the email (find it with search_emails, from: the sender); the reply goes to its sender (to its recipients if the user sent it) and quotes it.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
