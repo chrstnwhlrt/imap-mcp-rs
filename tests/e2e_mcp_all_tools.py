@@ -748,12 +748,52 @@ ok(
     twice.get("returned") == 1 and twice.get("matched") == 1 and twice.get("has_more") is False,
     str({k: twice.get(k) for k in ("matched", "returned", "has_more", "error")}),
 )
+# A filter the server cannot judge (attachments here, a term outside ASCII on
+# Outlook 365) reads the candidates until the page is full: judging only the
+# newest `limit` candidates left the page empty where they did not match. The
+# three older emails have a file, the five newest none.
+_other = imaplib.IMAP4_SSL("127.0.0.1", 3993, ssl_context=_ctx)
+_other.login("test", "password")
+for _n in range(3):
+    _other.append("B&APw-cher", None, None, (
+        "From: Alice <alice@example.com>\r\nTo: test@localhost\r\n"
+        f"Message-ID: <e2e-scan-file-{_n}@example.com>\r\nSubject: E2E scan file {_n}\r\n"
+        "MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"b\"\r\n\r\n"
+        "--b\r\nContent-Type: text/plain\r\n\r\nmit Anhang\r\n"
+        "--b\r\nContent-Type: application/pdf; name=\"r.pdf\"\r\n"
+        "Content-Disposition: attachment; filename=\"r.pdf\"\r\n"
+        "Content-Transfer-Encoding: base64\r\n\r\nJVBERi0xLjQK\r\n--b--\r\n"
+    ).encode())
+for _n in range(5):
+    _other.append("B&APw-cher", None, None, (
+        "From: Alice <alice@example.com>\r\nTo: test@localhost\r\n"
+        f"Message-ID: <e2e-scan-plain-{_n}@example.com>\r\nSubject: E2E scan plain {_n}\r\n\r\nohne Anhang\r\n"
+    ).encode())
+_other.logout()
+_scan = {"folder": "Bücher", "has_attachments": True, "since": datetime.now().date().isoformat()}
+scan2 = call("search_emails", {**_scan, "limit": 2})
+scan10 = call("search_emails", {**_scan, "limit": 10})
+scan_off = call("search_emails", {**_scan, "limit": 2, "offset": 2})
+ok(
+    "search_emails with a client-side filter: the page filled past non-matching candidates",
+    scan2.get("returned") == 2 and scan2.get("matched") == 3 and scan2.get("has_more") is True
+    and all(e.get("has_attachments") for e in scan2.get("emails", [])),
+    str({k: scan2.get(k) for k in ("matched", "returned", "has_more", "error")}),
+)
+ok(
+    "search_emails with a client-side filter: matched exact once every candidate is read",
+    scan10.get("returned") == 3 and scan10.get("matched") == 3 and scan10.get("has_more") is False
+    and scan_off.get("returned") == 1 and scan_off.get("has_more") is False,
+    str({k: scan10.get(k) for k in ("matched", "returned", "has_more")})
+    + str({k: scan_off.get(k) for k in ("matched", "returned", "has_more")}),
+)
 _other = imaplib.IMAP4_SSL("127.0.0.1", 3993, ssl_context=_ctx)
 _other.login("test", "password")
 for _box, _mid in (
     ("B&APw-cher", r_bcc3["message_id"]),
     ("B&APw-cher", "<e2e-twin-probe@example.com>"),
     ("INBOX", "<e2e-twin-probe@example.com>"),
+    ("B&APw-cher", "e2e-scan-"),
 ):
     _other.select(_box)
     _typ, _hits = _other.uid("SEARCH", None, "HEADER", "Message-ID", _mid.strip("<>"))

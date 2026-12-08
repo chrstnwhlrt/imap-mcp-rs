@@ -32,6 +32,15 @@ the MCP tool surface and the config format are the public API.
   the mail program was gone after the next revision. A revision now keeps
   the subject of the draft it replaces where that draft answers the same
   email, whatever `reply_all` says.
+- **A search with a filter the server cannot judge judged only the first
+  page.** Attachments, and on Outlook 365 terms outside ASCII, are matched
+  on the fetched rows, and only the newest `limit` candidates were fetched:
+  `text: "Grüße"` over seven days of an Exchange INBOX found nothing with
+  `limit` 5, the "No match" hint included, and 32 emails with `limit` 200,
+  while `has_more` stayed true after every candidate was read. The
+  candidates are now read in batches until the page is full, at most 500
+  per folder, and `offset` skips matches. `matched` counts what passed plus
+  the candidates not read, so it is exact once all of them are read.
 
 ## 3.3.2
 

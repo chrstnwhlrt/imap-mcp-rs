@@ -865,6 +865,18 @@ impl ClientFilter {
             && self.has_attachments.is_none()
     }
 
+    /// Whether rows are judged after they are fetched: the full-text criteria
+    /// the server could not take, the summary-level ones. The time cut is
+    /// not among them: it runs on the candidates before they are paged.
+    const fn filters_rows(&self) -> bool {
+        !(self.post.body.is_empty()
+            && self.subject.is_empty()
+            && self.from.is_empty()
+            && self.to.is_empty()
+            && self.from_any.is_empty()
+            && self.has_attachments.is_none())
+    }
+
     /// The summary-level criteria (everything except `post`, which the
     /// client layer already applied).
     fn matches(&self, email: &EmailSummary) -> bool {
@@ -1862,10 +1874,14 @@ async fn search_folders(
             .as_deref()
             .filter(|_| crate::imap_client::detect_folder_role(folder) == Some("sent"))
             .map_or((criteria, &filter.post), |sent| (sent, &by_date_header));
-        match client
-            .search_emails(folder, criteria, search.fetch_limit, search.offset, post)
-            .await
-        {
+        let found = if filter.filters_rows() {
+            scan_folder(client, folder, criteria, post, filter, search).await
+        } else {
+            client
+                .search_emails(folder, criteria, search.fetch_limit, search.offset, post)
+                .await
+        };
+        match found {
             Ok((results, matched)) => {
                 searched_any = true;
                 server_matched = server_matched.saturating_add(matched);
@@ -1894,6 +1910,67 @@ async fn search_folders(
         Some(err) if !searched_any => Err(err),
         _ => Ok((rows, server_matched)),
     }
+}
+
+/// How many candidates a search with client-side filters reads at a time
+/// (see [`scan_folder`]).
+const SCAN_BATCH: u32 = 50;
+
+/// How many candidates a search with client-side filters reads in one folder
+/// at most (see [`scan_folder`]): a year of a busy folder is thousands, and
+/// past this a narrower date range is the way on (`has_more` says so).
+const SCAN_CAP: u32 = 500;
+
+/// The rows of `folder` that the client-side filters keep, the first
+/// `search.offset` of them skipped, and what matched there.
+///
+/// Where the server cannot judge a criterion (attachments, a term outside
+/// ASCII on Outlook 365), it hands out candidates, and the filters judge
+/// the rows. Judging only the one page of `limit` candidates (the earlier
+/// way) left the page empty where the newest candidates did not match:
+/// `text: "Grüße"` over seven days of an Exchange INBOX gave nothing with
+/// `limit` 5, the "No match" hint included, and 32 rows with `limit` 200,
+/// and `has_more` stayed true after every candidate was read. So the
+/// candidates are read in batches, newest first, until the page is full,
+/// all of them are read or [`SCAN_CAP`] are. `matched` is what passed plus
+/// the candidates left unread: exact once all are read, an upper bound
+/// otherwise.
+async fn scan_folder(
+    client: &mut crate::imap_client::ImapClient,
+    folder: &str,
+    criteria: &str,
+    post: &PostFetchFilter,
+    filter: &ClientFilter,
+    search: Search<'_>,
+) -> anyhow::Result<(Vec<EmailSummary>, u32)> {
+    let need = search.offset.saturating_add(search.fetch_limit) as usize;
+    let mut kept: Vec<EmailSummary> = Vec::new();
+    // A message arriving between two batches moves the candidates on by
+    // one, so the next batch can begin with one already read.
+    let mut seen: HashSet<u32> = HashSet::new();
+    let mut read: u32 = 0;
+    let candidates = loop {
+        let (rows, candidates) = client
+            .search_emails(folder, criteria, SCAN_BATCH, read, post)
+            .await?;
+        read = read.saturating_add(SCAN_BATCH).min(candidates);
+        kept.extend(
+            rows.into_iter()
+                .filter(|row| seen.insert(row.uid) && filter.matches(row)),
+        );
+        if kept.len() >= need || read >= candidates || read >= SCAN_CAP {
+            break candidates;
+        }
+    };
+    let matched = u32::try_from(kept.len())
+        .unwrap_or(u32::MAX)
+        .saturating_add(candidates - read);
+    let page = kept
+        .into_iter()
+        .skip(search.offset as usize)
+        .take(search.fetch_limit as usize)
+        .collect();
+    Ok((page, matched))
 }
 
 /// Everything `render_search_payload` needs besides the rows and the head —
@@ -1949,9 +2026,9 @@ fn render_search_payload(
     // indistinguishable from a complete one, so a caller asking "everything
     // since date X" could silently miss the remainder. "Another call can
     // reach more": the server had more candidates than this page consumed,
-    // or thread collapsing cut rows. Client-side filters can thin a page
-    // without lowering `matched`, so `has_more` shares its upper-bound
-    // nature.
+    // or thread collapsing cut rows. With client-side filters `matched`
+    // counts the candidates a folder did not get to read as matches (see
+    // `scan_folder`), so `has_more` shares its upper-bound nature there.
     let has_more = p.matched as usize > p.offset as usize + rows_from_server
         || threads_before_cap.is_some()
         || rows_truncated;
@@ -3454,6 +3531,51 @@ mod tests {
         let filter = ClientFilter::default();
         let s = summary_with("Anything", "Whatever", "x@y");
         assert!(filter.matches(&s));
+    }
+
+    /// Rows are judged after the fetch for attachments and for terms the
+    /// server could not take, so those searches read candidates until the
+    /// page is full. A time bound alone cuts before the paging.
+    #[test]
+    fn only_filters_on_fetched_rows_make_a_search_read_on() {
+        let (_, plain) = build(
+            &SearchEmailsRequest {
+                since: Some("2026-12-01T10:00".into()),
+                text: Some("Rechnung".into()),
+                ..empty_req()
+            },
+            false,
+        );
+        assert!(!plain.filters_rows());
+        for req in [
+            SearchEmailsRequest {
+                has_attachments: Some(true),
+                since: Some("2026-12-01".into()),
+                ..empty_req()
+            },
+            SearchEmailsRequest {
+                text: Some("Grüße".into()),
+                since: Some("2026-12-01".into()),
+                ..empty_req()
+            },
+            SearchEmailsRequest {
+                from: Some("Müller".into()),
+                since: Some("2026-12-01".into()),
+                ..empty_req()
+            },
+        ] {
+            let (_, filter) = build(&req, false);
+            assert!(filter.filters_rows(), "{req:?}");
+        }
+        // Where the server takes UTF-8, the term goes to it.
+        let (_, server) = build(
+            &SearchEmailsRequest {
+                text: Some("Grüße".into()),
+                ..empty_req()
+            },
+            true,
+        );
+        assert!(!server.filters_rows());
     }
 
     #[test]
