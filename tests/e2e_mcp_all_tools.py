@@ -696,13 +696,36 @@ ok(
     [e["folder"] for e in later.get("emails", [])] == ["Steuer"] and later.get("matched") == 1,
     str(later)[:300],
 )
+# A search of every folder counts an email in two folders once: the copy
+# the dedup drops was counted in its folder too, and matched 2 beside the
+# one row made has_more true for an email that was not there.
 _other = imaplib.IMAP4_SSL("127.0.0.1", 3993, ssl_context=_ctx)
 _other.login("test", "password")
-_other.select("B&APw-cher")
-_typ, _hits = _other.uid("SEARCH", None, "HEADER", "Message-ID", r_bcc3["message_id"].strip("<>"))
-for _uid in (_hits[0] or b"").split():
-    _other.uid("STORE", _uid, "+FLAGS", "(\\Deleted)")
-_other.expunge()
+_probe = (
+    "From: Alice <alice@example.com>\r\nTo: test@localhost\r\n"
+    "Message-ID: <e2e-twin-probe@example.com>\r\nSubject: E2E twin probe\r\n\r\nzweimal\r\n"
+).encode()
+for _box in ("INBOX", "B&APw-cher"):
+    _other.append(_box, None, None, _probe)
+_other.logout()
+twice = call("search_emails", {"subject": "E2E twin probe"})
+ok(
+    "search_emails over every folder: an email in two folders counts once",
+    twice.get("returned") == 1 and twice.get("matched") == 1 and twice.get("has_more") is False,
+    str({k: twice.get(k) for k in ("matched", "returned", "has_more", "error")}),
+)
+_other = imaplib.IMAP4_SSL("127.0.0.1", 3993, ssl_context=_ctx)
+_other.login("test", "password")
+for _box, _mid in (
+    ("B&APw-cher", r_bcc3["message_id"]),
+    ("B&APw-cher", "<e2e-twin-probe@example.com>"),
+    ("INBOX", "<e2e-twin-probe@example.com>"),
+):
+    _other.select(_box)
+    _typ, _hits = _other.uid("SEARCH", None, "HEADER", "Message-ID", _mid.strip("<>"))
+    for _uid in (_hits[0] or b"").split():
+        _other.uid("STORE", _uid, "+FLAGS", "(\\Deleted)")
+        _other.uid("EXPUNGE", _uid)
 _other.logout()
 compact_drafts = call("list_drafts", {"compact": True})
 c_row = next((d for d in compact_drafts.get("drafts", []) if d.get("uid") == r_bcc3["uid"]), {})

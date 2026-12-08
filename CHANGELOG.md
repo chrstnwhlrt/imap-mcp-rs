@@ -3,6 +3,18 @@
 Notable changes per release. Versions follow [semantic versioning](https://semver.org):
 the MCP tool surface and the config format are the public API.
 
+## 3.3.3
+
+### Fixed
+
+- **A search of every folder counted an email in two folders twice.** The
+  copy the dedup dropped was still in `matched`: on Gmail, where an email of
+  INBOX is in All Mail as well, a search that found one email said
+  `matched: 2` and `has_more: true` beside its one row, and the description
+  tells a model to narrow the search then, for an email that was not there.
+  `matched` now leaves out the copies the search read. Copies among the
+  matches it did not read stay in the count, which remains an upper bound.
+
 ## 3.3.2
 
 A search by `message_id` without `folder` ends at the first folder that has

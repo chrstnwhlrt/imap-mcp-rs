@@ -1610,8 +1610,9 @@ impl Search<'_> {
         // back to (folder, uid) which is always unique and therefore never
         // dedups. Across accounts nothing is deduplicated: each copy is
         // one to act on in its own account.
-        if self.folder.is_none() {
+        let copies = if self.folder.is_none() {
             let mut seen: HashSet<String> = HashSet::new();
+            let read = rows.len();
             rows.retain(|email| {
                 let key = email
                     .message_id
@@ -1619,14 +1620,23 @@ impl Search<'_> {
                     .unwrap_or_else(|| format!("{}\x00{}", email.folder, email.uid));
                 seen.insert(key)
             });
-        }
+            read - rows.len()
+        } else {
+            0
+        };
 
         // `matched` counts what the folder searches matched (per-folder
-        // counts taken after the sub-day time cut). Full-text client-side
-        // filtering and cross-folder dedup happen after that count, so it is
-        // an upper bound in those cases — never lower than what exists,
-        // which keeps "returned < matched ⇒ there is more" true.
-        let matched = server_matched.max(u32::try_from(rows.len()).unwrap_or(u32::MAX));
+        // counts taken after the sub-day time cut), less the copies the
+        // dedup dropped: each of them was counted in its folder as well.
+        // Counted twice, an email in INBOX and All Mail made `matched` 2 next
+        // to its one row, and `has_more: true` sent a model narrowing its
+        // search for an email that was not there. Copies among the matches
+        // beyond the rows read and rows the client-side filters drop stay
+        // in the count, so it remains an upper bound: never lower than what
+        // exists, so `has_more` is never false while more exists.
+        let matched = server_matched
+            .saturating_sub(u32::try_from(copies).unwrap_or(u32::MAX))
+            .max(u32::try_from(rows.len()).unwrap_or(u32::MAX));
         Answer::Done((rows, matched))
     }
 }
