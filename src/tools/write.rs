@@ -94,12 +94,12 @@ pub struct DeleteEmailRequest {
 
 /// Response of the four flag tools. `account` is always included so the LLM
 /// can disambiguate when calling tools on multiple accounts in parallel.
-/// `succeeded` lists the UIDs whose flags the server acknowledged changing
-/// (see `imap_client::acknowledged_uids`); a UID already in the target state
-/// or unknown (stale after UIDVALIDITY rotation, externally expunged, typo)
-/// is omitted rather than echoed. There is deliberately no `failed` field
-/// here — see [`write_result`] for why the destructive tools have one and
-/// these do not.
+/// `succeeded` lists the UIDs the server acknowledged (see
+/// `imap_client::acknowledged_uids`). An unknown UID (stale after
+/// UIDVALIDITY rotation, externally expunged, typo) is never among them. One
+/// already in the target state usually is: servers normally answer for every
+/// message of the set. There is deliberately no `failed` field here — see
+/// [`write_result`] for why the destructive tools have one and these do not.
 fn write_ok(account: &str, succeeded: &[u32]) -> ToolResult {
     serde_json::to_string(&serde_json::json!({
         "account": account,

@@ -6,7 +6,8 @@
 
 # Filesystem directories from which attachment files may be read when composing
 # drafts. Default is `$XDG_RUNTIME_DIR/imap-mcp-rs` (systemd Linux) with
-# fallbacks to `$XDG_CACHE_HOME/imap-mcp-rs` and `/tmp/imap-mcp-rs-$USER`.
+# fallbacks to `$XDG_CACHE_HOME/imap-mcp-rs` (on macOS
+# `~/Library/Caches/imap-mcp-rs`) and `/tmp/imap-mcp-rs-$USER`.
 # Paths outside these dirs are rejected — this prevents a prompt-injected LLM
 # from attaching arbitrary local files like SSH keys. Symlinks are resolved,
 # so links that escape the whitelist are also rejected.
@@ -72,7 +73,8 @@ password = "your-app-specific-password"
 # client_secret = ""              # omit for public clients (see README)
 # No refresh_token here: tokens are state, not configuration. Run
 # `imap-mcp-rs reauth <account>` once — it performs the browser login and
-# stores the token in $XDG_STATE_HOME/imap-mcp-rs/tokens.toml (0600), where
-# the server also keeps it current as the provider rotates it.
+# stores the token in $XDG_STATE_HOME/imap-mcp-rs/tokens.toml (0600; on macOS
+# in ~/Library/Application Support/imap-mcp-rs/), where the server also keeps
+# it current as the provider rotates it.
 # A `refresh_token = "..."` line is still read, but only to bootstrap an
 # account that has no stored token yet (e.g. configs predating `reauth`).

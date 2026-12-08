@@ -2,9 +2,9 @@
 #
 # Release script for imap-mcp-rs: version bump + quality gates + commit + tag.
 # Follows the deploy.sh/set-version.sh convention of the sibling Rust repos,
-# with this repo's gates: the exact six jobs CI runs, so a red pipeline after
-# a release is impossible. The version lives only in Cargo.toml — flake.nix
-# reads it from there.
+# with this repo's gates: the checks CI runs, on this machine's toolchain
+# (CI takes the newest stable and runs the tests on macOS as well). The
+# version lives only in Cargo.toml — flake.nix reads it from there.
 #
 # Usage:
 #   ./deploy.sh current          Show current version
@@ -83,7 +83,7 @@ info "Updating Cargo.toml (flake.nix follows automatically)..."
 sed -i "s/^version = \".*\"/version = \"$VERSION\"/" Cargo.toml
 
 echo ""
-info "Quality gates — the same six jobs CI runs..."
+info "Quality gates, the checks CI runs..."
 info "  1/6 cargo fmt --all --check"
 cargo fmt --all --check
 info "  2/6 cargo clippy (pedantic + nursery, warnings denied)"

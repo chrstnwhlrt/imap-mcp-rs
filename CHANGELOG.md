@@ -3,6 +3,122 @@
 Notable changes per release. Versions follow [semantic versioning](https://semver.org):
 the MCP tool surface and the config format are the public API.
 
+## 3.3.0
+
+A day of drafting in an Exchange account on 7 December 2026 brought up
+blind copies on replies, emails sent from older drafts, drafts that Outlook
+saves anew and a parameter that did nothing. Christian decided on all five
+changes. `initialize` and `server/discover` are byte for byte those of
+3.2.9 apart from the version. `tools/list` differs by the three new
+parameters alone.
+
+### Added
+
+- **`draft_reply` and `draft_forward` take `bcc`**, as `draft_email` does.
+  Every draft response names its `bcc`. Of the drafts written that
+  day 18 were replies, each with the same three blind copies the user
+  added by hand. One went out without them.
+- **A revision keeps the blind copies it leaves out**, in all three draft
+  tools, as a revision of `draft_email` or `draft_forward` keeps `to` and
+  `cc`. A `bcc` the revision gives replaces the old one.
+  `bcc_warning` names the addresses it leaves out, so a model that passed
+  one address to add it learns that it removed the others. Until now a
+  revision dropped every blind copy without a word.
+- **`get_email` and `get_thread` show the blind copies** of the user's own
+  drafts and sent emails as `bcc` and rows count them in `bcc_count`. Both
+  are absent where a message names none, which is practically every email
+  that arrived. That day only a search for an address in the text found
+  the drafts with blind copies.
+- **`search_emails` finds an email by its `message_id`**, compact
+  `list_drafts` rows carry it after the `uid` and every draft response
+  names it. Outlook saves a draft it opens under a new UID with the same
+  Message-ID. That happened eight times that day, each time leaving a
+  reference by UID that led nowhere.
+
+### Changed
+
+- **A parameter a tool does not have is refused** with an error that
+  names the tool's parameters and, where exactly one other tool has it,
+  that tool (`retryable: false`). Ignored, `list_emails` with `since`
+  listed the newest emails of every date. A parameter sent as `null` asks
+  for nothing and passes. So do the ones the schema leaves out (`account`
+  with one account, the alias `unread_only`). The schemas stay as they
+  were. In the 2179 calls recorded while measuring with Gemma, five
+  carried such a parameter: `folder` on `draft_email` three times and
+  `subject` on `draft_forward` twice.
+- **In the sent folder `since` and `before` mean when an email was sent.**
+  Exchange keeps the arrival time of the draft an email was sent from. Two
+  emails sent at 17:20 from drafts written at 15:38 carried 15:38, so a
+  search from 16:30 on found neither. In the folder whose role is `sent`
+  the server now narrows by `SENTSINCE` and `SENTBEFORE` and cuts at the
+  `Date` header, which the row shows as `date`, so those rows carry no
+  `internal_date`. Every other folder keeps the arrival time. In the inbox
+  a stranger writes the `Date` header.
+- **An email with two `Date` headers shows its arrival time as `date`**,
+  as one without a usable `Date` header does. RFC 5322 allows one, and
+  readers differ in which of two they take: Dovecot the first, the parser
+  of this server the last.
+- **A `replaces_uid` that names no draft is refused before anything is
+  saved.** Until now the new version was saved and a warning said that the
+  old one was gone, so with a draft Outlook had saved anew there were two.
+  The error says that a mail program may have saved the draft under a new
+  UID and where to find it. A `replaces_uid` of 0, which no UID is, counts
+  as none, since a model fills an optional number with it. A revision reads
+  only the headers of the draft it replaces, not its attachments.
+- The Gemma kit builds its copy of Otomo's configuration with Otomo's
+  `scripts/config_copy.py`, as otomo's own measurements do. Since 25
+  November the configuration lives in `~/.config/otomo/` with an identity
+  per file. Since 1 December every configuration keeps its state under its
+  own id. The copy has an id of its own, whose state folder goes with
+  the run, so the probe never touches the assistant's real state.
+
+### Fixed
+
+- **`before` with a time of day lost emails from shortly after
+  midnight.** The server narrows by day and `BEFORE` leaves out the day
+  it names. `before` moved that day one past the UTC day of the bound,
+  but east of UTC the bound's own day can already be that day.
+  `before: 2026-12-08T00:30` in Berlin is 23:30 UTC on the 7th, so
+  `BEFORE 8-Dec-2026` dropped an email of 00:10 on the 8th. That held on
+  a server in Berlin time and in the sent folder, where `SENTBEFORE`
+  compares the day of the `Date` header. The server's window now reaches
+  two days past the bound and the exact cut is still made client-side.
+- **A move could fail when the check of its target folder broke the
+  session.** The server looks the target folder up before it moves
+  anything. Where that lookup found the connection dead, the move went on
+  without a session and failed with "Not connected to IMAP server",
+  marked as not retryable. The lookup now runs before the server makes
+  sure of its session, so the move goes on over a fresh one.
+- **Parts of the documentation were wrong.** It said that the flag tools
+  leave out an email already in the state asked for. IMAP servers normally
+  answer for every email of the call, so `succeeded` usually lists it.
+  Without UIDPLUS `delete_draft` refuses like a permanent delete unless
+  `allow_unsafe_expunge` is set. An argument a tool cannot read at all (a
+  `uid` that is not a number) comes back from the MCP layer as plain text
+  without `retryable`. `reauth --port` needs no second redirect URI, since
+  Entra ignores the port of a loopback address, and its error for an
+  unusable port no longer says otherwise. The list of what a
+  successful prompt injection can still do now names moving and deleting
+  emails too. Outgoing header values were said to lose the same characters
+  as the text a model reads. They lose control characters, line
+  separators, the BOM and tag characters, not bidi or zero-width ones.
+  The README, the sample configuration and `--help` name the
+  macOS directories next to the Linux ones: the configuration and the token
+  state in `~/Library/Application Support/imap-mcp-rs/`, downloads in
+  `~/Library/Caches/imap-mcp-rs`.
+
+Gemma 4 E4B measured both through Otomo in one window, three runs each,
+with Otomo's agents as configured. 3.3.0 got 92 of 99 requests of the
+catalogue right, as did 3.2.9. With two read-only accounts it got 36 of 42
+against 35 of 42. 11 requests came out differently, six of them better,
+with the same system prompts and the same tool definitions apart from the
+three new parameters. A parameter was refused once. Revising a draft,
+Gemma passed `folder` to `draft_email`, called again without it in the
+same turn and got the request right.
+
+417 unit tests (414 in the library, three in the binary), 26 GreenMail
+integration tests and 95 checks in the MCP end-to-end script.
+
 ## 3.2.9
 
 The crates released since 3.2.8, among them rmcp 3.11.0. `initialize` and

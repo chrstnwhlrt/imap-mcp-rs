@@ -248,10 +248,9 @@ impl CliOptions {
                     // URI still says ":0" — the browser would never reach us
                     // and the command would just sit there. Reject it.
                     let parsed = match raw.parse::<u16>() {
-                        Ok(0) | Err(_) => bail!(
-                            "--port must be a number between 1 and 65535 (got \"{raw}\"); \
-                             the port has to match a redirect URI registered on the app"
-                        ),
+                        Ok(0) | Err(_) => {
+                            bail!("--port must be a number between 1 and 65535 (got \"{raw}\")")
+                        }
                         Ok(p) => p,
                     };
                     if port.replace(parsed).is_some() {

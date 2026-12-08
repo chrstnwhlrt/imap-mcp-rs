@@ -16,7 +16,7 @@ Built in Rust. Packaged with Nix.
 - **Honest result counts** — `search_emails` reports what the server matched next to what it returned, so a capped result is never mistaken for a complete one; `compact: true` trims listing rows by ~80% when scanning a large window
 - **Batch operations** — mark, flag, move, delete take arrays of UIDs (capped at 1000 per call; `delete_draft` is capped at 25 because drafts are expunged, not moved to Trash)
 - **Thread reconstruction** — `get_thread` follows References/In-Reply-To headers across primary and Sent folders; `list_emails(group_by_thread: true)` collapses inboxes into one row per conversation
-- **Write-op dry-run** — every mutating tool (`move_email`, `delete_email`, `mark_as_*`, `flag`/`unflag`) accepts `dry_run: true` to preview without touching IMAP, so the LLM can confirm with the user before committing
+- **Write-op dry-run** — the tools that change existing emails (`move_email`, `delete_email`, `mark_as_*`, `flag`/`unflag`) accept `dry_run: true` to preview without touching IMAP, so the LLM can confirm with the user before committing
 - **Safe draft revision** — `replaces_uid` on any `draft_*` writes the new version before removing the old one; IMAP cannot update in place, and doing it by hand loses the text if the second step fails. Each save returns the new `uid`, so revising again needs no lookup
 - **Inline images** — mark an attachment `inline` and place it in the body with `![alt](cid:<id>)`; the image renders at that spot instead of dangling at the end, in an RFC 2387 `multipart/related` tree, with a readable placeholder in the plaintext part
 - **Prompt-injection hardening** — no send path at all, attachment whitelist, per-account write gates, an untrusted-content marker inline in every body-carrying response, and a flag for messages whose plain-text part hides content from the HTML the user sees
@@ -41,7 +41,7 @@ nix profile add .
 
 ### Configure
 
-Create `~/.config/imap-mcp-rs/config.toml`:
+Create `~/.config/imap-mcp-rs/config.toml` (on macOS `~/Library/Application Support/imap-mcp-rs/config.toml`, see [Config file locations](#config-file-locations)):
 
 ```toml
 [[accounts]]
@@ -66,7 +66,7 @@ password = "your-app-specific-password"
 }
 ```
 
-The server finds `~/.config/imap-mcp-rs/config.toml` automatically. Override with `--config /path/to/config.toml` or the `IMAP_MCP_CONFIG` environment variable.
+The server finds that file automatically. Override with `--config /path/to/config.toml` or the `IMAP_MCP_CONFIG` environment variable.
 
 ## Tools
 
@@ -93,10 +93,10 @@ A search for words that finds nothing comes with a `hint` and the ten newest INB
 | Tool | Description |
 |------|-------------|
 | `list_folders` | List all email folders with total and unread message counts. Well-known folders (Drafts, Sent, Trash) include a `role` field set to `"drafts"` / `"sent"` / `"trash"` so the LLM can pick the right folder without heuristically matching localized names. Names arrive in IMAP's modified UTF-7; when that differs from the readable form, `display_name` carries the decoded version (`Entw&APw-rfe` → `Entwürfe`). `name` is what the server accepts, and the other tools also take the readable form and role words (see [Folder Names](#folder-names)). `prefix` (matches the decoded name too) and `unread_only` narrow a large mailbox; `total` still reports the unfiltered count. |
-| `list_emails` | List emails in a folder with preview snippets (~200 chars). Supports pagination via `limit`/`offset`, filtering with `unread_only`, and conversation collapsing via `group_by_thread: true` (annotates `thread_message_count`, fetches 3× the limit internally). Summary rows include `to` truncated to 3 addresses plus `to_count` / `cc_count` for the real sizes — mass-mails don't inflate the response. Returns `total` (folder count) and `matched` (filter count, counted in messages even when grouping), with `unread_only` also as `unread`, ahead of `total`; if collapsing left more threads than `limit`, `threads_truncated_from` says how many there were. `compact: true` trims each row to identity, sender, subject, date and flags (plus `thread_message_count` when grouping; ~80% smaller) for large scans. |
-| `get_email` | Get a single email with full content: headers, body text, attachment metadata (each with its `index` for `download_attachment`), and flags. `date` is the machine's local time with its offset, `date_original` keeps the sender's own rendition when its offset differs. Uses `BODY.PEEK[]` so it does **not** mark the email as read. The response carries `content_warning` (bodies are untrusted input) and, if the message's plain-text and HTML parts disagree in a suspicious way, `body_parts_diverge`. Pass `include_html: true` to include `body_html` (off by default — HTML bodies of marketing/order emails are typically 40–60 KB of inlined CSS); it stays `null` for a message without an HTML part. `body_text` joins all text parts in reading order, so text after an inline photo is not lost, and HTML-only mail arrives converted to text. Inline images (a phone's photo between two text parts, a logo referenced by the HTML) are listed in `attachments` like any other file. |
-| `get_thread` | Reconstruct a full conversation thread from any email in it. Searches by Message-ID, References, and In-Reply-To headers, sibling branches of the thread root included, with an opt-in subject-line fallback (`strict: false`). Automatically includes your own replies from the Sent folder and deduplicates across folders by Message-ID. `include_html: true` to include HTML bodies. |
-| `search_emails` | Search with multiple criteria combined via AND: `from`/`from_any`/`from_all`, `to`, `subject`/`subject_all`, `text`/`text_any`/`text_all`, `since`/`before`, `is_read`, `is_flagged`, `is_answered`, `has_attachments`, `min_size`/`max_size` (bytes, IMAP-native). `_any` variants OR within a field (`["amazon.de", "paypal.com"]`); `_all` variants AND within a field. Several words in `text` or `subject` must all occur, `"quoted words"` stay one phrase, and filler words (der, vom, the, Mail …) are left out, so `"Newsletter vom Radhaus"` finds the newsletter. A word joined by hyphens counts as its parts when each has three letters or more, so `Telekom-Rechnung` also finds "Rechnung der Telekom". `since`/`before` also take a time of day (`2026-08-15T12:20`, local; or with `Z`/`±HH:MM`) — the sub-day part is cut client-side against INTERNALDATE (arrival time), and result rows then carry it as `internal_date`, so a `date` outside the bound (the sender's header) is explainable in place. `group_by_thread: true` collapses into conversations exactly as in `list_emails`, so "unread since 12:20, grouped" is one call. `unread_only` is still accepted as an alias for `is_read`, though no longer offered in the schema. Non-ASCII search terms automatically use `CHARSET UTF-8`. At least one criterion required. Omit `folder` to search all folders — every folder is searched, and Gmail's label duplicates (including the `[Gmail]/All Mail` mirror) are deduplicated by Message-ID afterwards, so archived mail that exists only in All Mail is still found. A folder that refuses a search, such as the `\Noselect` parent `[Gmail]`, is skipped, while a dropped connection fails the whole call with `retryable: true`. A search for words that finds nothing says what to try instead (`hint`). Returns `matched` (server-side count), `returned`, and `has_more` — check `has_more` instead of doing arithmetic; client-side filters (`has_attachments`, diverted non-ASCII terms) can push `returned` below `matched` without anything missing, while sub-day time bounds are already inside the count. `offset` pages within a single folder (across folders it would skip in each one, so that combination is refused). `compact: true` trims each row to identity, sender, subject, date and flags (plus `thread_message_count` / `internal_date` when applicable). |
+| `list_emails` | List emails in a folder with preview snippets (~200 chars). Supports pagination via `limit`/`offset`, filtering with `unread_only`, and conversation collapsing via `group_by_thread: true` (annotates `thread_message_count`, fetches 3× the limit internally). Summary rows include `to` truncated to 3 addresses plus `to_count` / `cc_count` for the real sizes — mass-mails don't inflate the response. A row of the user's own draft or sent email that names blind copies counts them in `bcc_count` (absent otherwise; mail that arrived practically never carries a `Bcc` header). Returns `total` (folder count) and `matched` (filter count, counted in messages even when grouping), with `unread_only` also as `unread`, ahead of `total`; if collapsing left more threads than `limit`, `threads_truncated_from` says how many there were. `compact: true` trims each row to identity, sender, subject, date, flags and `has_attachments` (plus `thread_message_count` when grouping and `bcc_count` where there are blind copies; ~80% smaller) for large scans. |
+| `get_email` | Get a single email with full content: headers, body text, attachment metadata (each with its `index` for `download_attachment`), and flags. The user's own drafts and sent emails show their blind copies as `bcc`, after `cc`; the field is absent where a message names none. `date` is the machine's local time with its offset, `date_original` keeps the sender's own rendition when its offset differs. Uses `BODY.PEEK[]` so it does **not** mark the email as read. The response carries `content_warning` (bodies are untrusted input) and, if the message's plain-text and HTML parts disagree in a suspicious way, `body_parts_diverge`. Pass `include_html: true` to include `body_html` (off by default — HTML bodies of marketing/order emails are typically 40–60 KB of inlined CSS); it stays `null` for a message without an HTML part. `body_text` joins all text parts in reading order, so text after an inline photo is not lost, and HTML-only mail arrives converted to text. Inline images (a phone's photo between two text parts, a logo referenced by the HTML) are listed in `attachments` like any other file. |
+| `get_thread` | Reconstruct a full conversation thread from any email in it. Searches by Message-ID, References, and In-Reply-To headers, sibling branches of the thread root included, with an opt-in subject-line fallback (`strict: false`). Automatically includes your own replies from the Sent folder and deduplicates across folders by Message-ID; those show their blind copies as `bcc`, as in `get_email`. `include_html: true` to include HTML bodies. |
+| `search_emails` | Search with multiple criteria combined via AND: `from`/`from_any`/`from_all`, `to`, `subject`/`subject_all`, `text`/`text_any`/`text_all`, `since`/`before`, `is_read`, `is_flagged`, `is_answered`, `has_attachments`, `min_size`/`max_size` (bytes, IMAP-native). `_any` variants OR within a field (`["amazon.de", "paypal.com"]`); `_all` variants AND within a field. Several words in `text` or `subject` must all occur, `"quoted words"` stay one phrase, and filler words (der, vom, the, Mail …) are left out, so `"Newsletter vom Radhaus"` finds the newsletter. A word joined by hyphens counts as its parts when each has three letters or more, so `Telekom-Rechnung` also finds "Rechnung der Telekom". `since`/`before` also take a time of day (`2026-08-15T12:20`, local; or with `Z`/`±HH:MM`) — the sub-day part is cut client-side against INTERNALDATE (arrival time), and result rows then carry it as `internal_date`, so a `date` outside the bound (the sender's header) is explainable in place. In the sent folder (the folder whose role is `sent`) `since` and `before` mean when an email was sent instead. The server narrows by `SENTSINCE`/`SENTBEFORE` there and the exact cut runs against the `Date` header, which is what the row shows as `date` (its arrival where a message has none), so those rows carry no `internal_date`. Exchange keeps the arrival time of the draft an email was sent from. Two emails sent at 17:20 from drafts written at 15:38 carried 15:38, so a search from 16:30 on found neither. The user's own mail program writes that header, not a stranger. `message_id` finds an email by its Message-ID (`HEADER Message-ID`, with or without the angle brackets rows show), also a draft that Outlook saved anew under another UID when it was opened. It always goes to the server, so one with characters outside ASCII (a domain with an umlaut) finds nothing on Outlook 365. `group_by_thread: true` collapses into conversations exactly as in `list_emails`, so "unread since 12:20, grouped" is one call. `unread_only` is still accepted as an alias for `is_read`, though no longer offered in the schema. Non-ASCII search terms automatically use `CHARSET UTF-8`. Outlook 365 finds nothing with it, so there such terms are matched client-side, which needs a criterion the server can take beside them to bound the candidates (a date is enough). At least one criterion required. Omit `folder` to search all folders — every folder is searched, and Gmail's label duplicates (including the `[Gmail]/All Mail` mirror) are deduplicated by Message-ID afterwards, so archived mail that exists only in All Mail is still found. A folder that refuses a search, such as the `\Noselect` parent `[Gmail]`, is skipped, while a dropped connection fails the whole call with `retryable: true`. A search for words that finds nothing says what to try instead (`hint`). Returns `matched` (server-side count), `returned`, and `has_more` — check `has_more` instead of doing arithmetic; client-side filters (`has_attachments`, diverted non-ASCII terms) can push `returned` below `matched` without anything missing, while sub-day time bounds are already inside the count. `offset` pages within a single folder (across folders it would skip in each one, so that combination is refused). `compact: true` trims each row to identity, sender, subject, date, flags and `has_attachments` (plus `thread_message_count` / `internal_date` / `bcc_count` when applicable). |
 | `download_attachment` | Download an email attachment to a local file under an allowed attachment directory. Pick it by `index` (from `get_email`'s `attachments[].index` — the unambiguous handle) or by `filename`; an ambiguous name (nameless parts all render as `"attachment"`) errors with the candidate indices instead of silently picking one. Each download gets its own UUID subdirectory containing the file under its **original sanitized filename** (e.g. `<base>/<uuid>/Lebenslauf.pdf`) — so re-attaching via `draft_*(attachments=[...])` preserves the original filename for the recipient. |
 
 ### Organizing
@@ -105,7 +105,7 @@ All organizing tools support **batch operations** — pass an array of UIDs to o
 
 | Tool | Description |
 |------|-------------|
-| `mark_as_read` | Set the `\Seen` flag on one or more emails. Supports `dry_run: true`; blocked by `allow_flag_change = false`. Returns only UIDs whose flags actually changed (already-read and stale UIDs are skipped silently). Careful in bulk: the unread state is often a human's work queue, and there is no record of what was unread before. |
+| `mark_as_read` | Set the `\Seen` flag on one or more emails. Supports `dry_run: true`; blocked by `allow_flag_change = false`. Returns the UIDs the server acknowledged, which leaves out a stale UID. An email that was already read is usually among them, since IMAP servers normally answer for every email of the call. Careful in bulk: the unread state is often a human's work queue, and there is no record of what was unread before. |
 | `mark_as_unread` | Remove the `\Seen` flag from one or more emails. Supports `dry_run: true`; blocked by `allow_flag_change = false`. |
 | `flag_email` | Set the `\Flagged` flag (star in Gmail, flag in Outlook/Apple Mail). Supports `dry_run: true`; blocked by `allow_flag_change = false`. |
 | `unflag_email` | Remove the `\Flagged` flag. Supports `dry_run: true`; blocked by `allow_flag_change = false`. |
@@ -116,10 +116,10 @@ All organizing tools support **batch operations** — pass an array of UIDs to o
 
 | Tool | Description |
 |------|-------------|
-| `draft_reply` | Create a reply draft with proper threading (In-Reply-To, References, Outlook-style quoting), addressed to the original's `Reply-To` when it names one and to its sender otherwise. The images the quote shows stay in it, attachments do not come along. Supports `reply_all` (excludes your own address automatically), `cc`, `attachments` (incl. inline images via `{path, inline, cid}` + `![alt](cid:<id>)` in the body), and `replaces_uid` (revise an existing draft). |
-| `draft_forward` | Forward an email with the original text and its attachments included, as a mail client does; an image the original's HTML shows (a signature's logo) stays inline in the quote. **Requires `to`** — forwarding never auto-selects recipients the way `draft_reply` does. Optionally add message body, `cc`, `attachments`, and `replaces_uid`. |
+| `draft_reply` | Create a reply draft with proper threading (In-Reply-To, References, Outlook-style quoting), addressed to the original's `Reply-To` when it names one and to its sender otherwise. The images the quote shows stay in it, attachments do not come along. Supports `reply_all` (excludes your own address automatically), `cc`, `bcc`, `attachments` (incl. inline images via `{path, inline, cid}` + `![alt](cid:<id>)` in the body) and `replaces_uid` (revise an existing draft). |
+| `draft_forward` | Forward an email with the original text and its attachments included, as a mail client does; an image the original's HTML shows (a signature's logo) stays inline in the quote. **Requires `to`** — forwarding never auto-selects recipients the way `draft_reply` does. Optionally add message body, `cc`, `bcc`, `attachments` and `replaces_uid`. |
 | `draft_email` | Compose a new email from scratch with `to`, `subject`, `body`, `cc`, `bcc`, `attachments`, and `replaces_uid`. |
-| `list_drafts` | List pending drafts in the account's Drafts folder (newest first). Supports `limit` / `offset` pagination and returns `total` (all drafts) alongside `returned`. `compact: true` trims each row as in `list_emails`. Useful for tracking drafts awaiting manual send. |
+| `list_drafts` | List pending drafts in the account's Drafts folder (newest first). Supports `limit` / `offset` pagination and returns `total` (all drafts) alongside `returned`. `compact: true` trims each row as in `list_emails` and keeps the `message_id` after the `uid`, since Outlook saves every draft it opens under a new UID and the same Message-ID. That is the handle by which `search_emails` finds it again. Useful for tracking drafts awaiting manual send. |
 | `delete_draft` | Delete one or more drafts via UID EXPUNGE (scoped — other drafts are untouched). Takes `uids: [u32...]`; capped at 25 per call, since there is no Trash to recover from. Returns `{account, succeeded: [uids], failed: [uids]}`. Bypasses `allow_delete` because the Drafts folder is the user's own workspace; only `read_only = true` blocks it. `succeeded`/`failed` report exactly what existed — an already-deleted draft lands in `failed`, not silently in neither. **To revise a draft, don't use this** — pass `replaces_uid` to `draft_*` instead. |
 
 Drafts are rendered as **Outlook Web–style HTML** with proper structure: `<html>`/`<head>` wrapper, `elementToProof` classes, signature wrapper, appendonsend marker, and `divRplyFwdMsg` quote blocks. The plaintext MIME part mirrors the same format — signature included, original quoted below a `From/Sent/To/Subject` header block instead of `> ` prefixes. Replies and forwards quote the original's **sanitized HTML** (formatting, links and tables survive; scripts, event handlers and `javascript:` URLs are stripped), falling back to escaped plaintext when the original has no HTML part. Drafts carry an explicit `Message-ID` (domain from config or the sender address — never the machine's hostname), a `Date` header in the local timezone, and the `\Seen` flag, so the saved draft is indistinguishable from one composed in the mail client directly.
@@ -132,7 +132,7 @@ Drafts are rendered as **Outlook Web–style HTML** with proper structure: `<htm
 - **`message_id_domain`** — Domain used in generated `Message-ID` headers (`<random@domain>`). Optional: defaults to the domain of the sender address
 - **`locale = "en"` / `"de"`** — Controls reply prefix (`Re:` / `AW:`), forward prefix (`Fwd:` / `WG:`), quote labels (`From/Sent/To/Subject` / `Von/Gesendet/An/Betreff`), date format, and body font (Aptos for EN, Tahoma for DE)
 
-**Attachments** — all draft tools accept an optional `attachments` parameter (array of local file paths). Attachment paths must be within `allowed_attachment_dirs` (default: `$XDG_RUNTIME_DIR/imap-mcp-rs` on systemd Linux, otherwise `$XDG_CACHE_HOME/imap-mcp-rs`, with a per-user `/tmp/imap-mcp-rs-$USER` fallback — `download_attachment` saves here). Paths outside the whitelist are rejected, and symlink/`..` escapes are blocked via `canonicalize`. Per-file cap: 50 MiB, aggregate cap per draft: 100 MiB, counting what a forward or reply takes from the original. See [Security](#security) for the threat model.
+**Attachments** — all draft tools accept an optional `attachments` parameter (array of local file paths). Attachment paths must be within `allowed_attachment_dirs` (default: `$XDG_RUNTIME_DIR/imap-mcp-rs` on systemd Linux, otherwise `$XDG_CACHE_HOME/imap-mcp-rs` (on macOS `~/Library/Caches/imap-mcp-rs`), with a per-user `/tmp/imap-mcp-rs-$USER` fallback — `download_attachment` saves here). Paths outside the whitelist are rejected, and symlink/`..` escapes are blocked via `canonicalize`. Per-file cap: 50 MiB, aggregate cap per draft: 100 MiB, counting what a forward or reply takes from the original. See [Security](#security) for the threat model.
 
 **Inline images** — an attachment entry can also be an object, which places the file *inside* the body instead of appending it:
 
@@ -154,9 +154,9 @@ The MIME tree follows RFC 2387: inline parts sit in a `multipart/related` (carry
 
 Only raster images can be inlined (`image/*` minus SVG). A marker always renders an `<img>` tag, so a PDF marked `inline` would arrive as a broken picture; SVG is refused because it can carry script and inline files often originate from a received message via `download_attachment`. Type detection is extension-based, so the file needs a correct suffix.
 
-**Revising a draft** — IMAP has no update-in-place: replacing a draft means writing a new message and removing the old one. Pass `replaces_uid` to `draft_reply` / `draft_forward` / `draft_email` and the server does exactly that, in the safe order — the new version is appended first, the old one deleted only after it succeeded, so a failure can never leave you with neither. The response then carries `replaced_uid`, or `replace_warning` if the new draft was saved but the old one could not be removed. Doing it by hand (`delete_draft` then `draft_*`) risks losing the text if the second call fails. A revision keeps what it leaves out of `to`, `cc` and `subject` (`draft_email`) or `to` and `cc` (`draft_forward`): those come from the draft it replaces. `bcc` and attachments are not carried over. One caveat for inline images: `get_email` on a saved draft shows them as `[alt]` placeholders, not as `![alt](cid:…)` markers — when revising such a draft, re-write the markers and pass the inline attachments again, otherwise the images arrive as regular attachments.
+**Revising a draft** — IMAP has no update-in-place: replacing a draft means writing a new message and removing the old one. Pass `replaces_uid` to `draft_reply` / `draft_forward` / `draft_email` and the server does exactly that, in the safe order — the new version is appended first, the old one deleted only after it succeeded, so a failure can never leave you with neither. The response then carries `replaced_uid`, or `replace_warning` if the new draft was saved but the old one could not be removed. Doing it by hand (`delete_draft` then `draft_*`) risks losing the text if the second call fails. A revision keeps what it leaves out of `to`, `cc`, `bcc` and `subject` (`draft_email`), `to`, `cc` and `bcc` (`draft_forward`) or `bcc` (`draft_reply`, whose `to` and `cc` follow from the email it answers): those come from the draft it replaces. A `bcc` the revision gives replaces the old one. `bcc_warning` names the addresses of the old draft it leaves out, so a model that passed one address to add it learns that it removed the others. Attachments are not carried over. The draft a `replaces_uid` names is read before anything is saved (its headers alone). A UID that names no draft is refused with `nothing was saved`; a `replaces_uid` of 0, which no UID is, counts as none. Outlook saves a draft it opens under a new UID. Before 3.3.0 the new version then landed beside it. The refusal points to `list_drafts` and to `search_emails` by `message_id`. One caveat for inline images: `get_email` on a saved draft shows them as `[alt]` placeholders, not as `![alt](cid:…)` markers — when revising such a draft, re-write the markers and pass the inline attachments again, otherwise the images arrive as regular attachments.
 
-Every `draft_*` response also carries the new draft's own `uid`, so a revision loop can feed it straight back as the next `replaces_uid` without a `list_drafts` in between. `APPEND` does not return the UID through the IMAP client library, so it is looked up by `Message-ID` right after saving; on a server where that lookup finds nothing the field is simply absent — the draft is saved either way.
+Every `draft_*` response also carries the new draft's own `uid`, so a revision loop can feed it straight back as the next `replaces_uid` without a `list_drafts` in between. It also carries the draft's `message_id`, which stays when a mail program saves the draft anew under another UID. `APPEND` does not return the UID through the IMAP client library, so it is looked up by `Message-ID` right after saving; on a server where that lookup finds nothing the field is simply absent — the draft is saved either way.
 
 **Recipients** (`to`, `cc`, `bcc`) take one entry per recipient, either a bare `alice@example.com` or `Alice Example <alice@example.com>`. Entries that would end up as a broken header (a comma-separated list in one entry, a name without an address, an empty string) are refused with an error naming the entry, and `draft_forward` and `draft_email` need at least one `to`. Reply-all addresses everyone once and leaves out your own address.
 
@@ -164,7 +164,7 @@ Every `draft_*` response also carries the new draft's own `uid`, so a revision l
 
 With several accounts configured, every tool that works on one email or writes (`get_email`, `get_thread`, `download_attachment`, the organizing and composing tools) **requires** `account`: a silent fallback to the first account once composed drafts from the wrong mailbox under the wrong sender, so an omitted name errors and lists the accounts. The rows of a listing or search name the account to pass. `list_folders`, `list_emails`, `search_emails` and `list_drafts` read all accounts when `account` is left out (see [Multi-Account](#multi-account)). With a single account, `account` is not offered at all.
 
-A failed call returns a tool result flagged `isError: true` whose text is the JSON object `{"error": "...", "retryable": bool}`. A folder that does not exist is refused with the names of the folders there are. Error responses always carry `retryable`: `true` marks transient conditions (server temporarily unavailable, dropped connection — retrying is sensible), `false` marks facts (folder doesn't exist, UID unknown, permission denied — fix the call instead). Timestamps in results (`date`, `internal_date`) are the machine's local time with its offset, so a model tells the user the time they live in; read from a UTC timestamp, it gave the hour an hour off. The sender's own rendition stays in `date_original` where its offset differs. A message without a usable `Date` header gets its arrival time (INTERNALDATE) as `date` instead of `null`.
+A failed call returns a tool result flagged `isError: true` whose text is the JSON object `{"error": "...", "retryable": bool}`. A folder that does not exist is refused with the names of the folders there are. A parameter the tool does not have is refused too, with the parameters the tool takes and, where exactly one other tool has it, that tool (`list_emails has no parameter since. ... since is a parameter of search_emails.`). Ignored, `list_emails` with `since` had listed the newest emails of every date without a word. One sent as `null` asks for nothing and passes. An argument the tool cannot read at all (a `uid` that is not a number, a required parameter left out) is refused by the MCP layer before the tool runs: flagged the same way, but as plain text (``failed to deserialize parameters: missing field `uid` ``) without `retryable`. The server's own error responses always carry `retryable`: `true` marks transient conditions (server temporarily unavailable, dropped connection — retrying is sensible), `false` marks facts (folder doesn't exist, UID unknown, permission denied — fix the call instead). Timestamps in results (`date`, `internal_date`) are the machine's local time with its offset, so a model tells the user the time they live in; read from a UTC timestamp, it gave the hour an hour off. The sender's own rendition stays in `date_original` where its offset differs. A message without a usable `Date` header gets its arrival time (INTERNALDATE) as `date` instead of `null`. Two `Date` headers, which RFC 5322 does not allow, count as none, since mail servers read either of them.
 
 ## Command line
 
@@ -177,7 +177,7 @@ imap-mcp-rs --help                           # usage summary
 imap-mcp-rs --version                        # version
 
 imap-mcp-rs reauth <account>                 # (re-)authorize an OAuth2 account in the browser
-imap-mcp-rs reauth Office --port 9000        # different loopback port (register that URI too)
+imap-mcp-rs reauth Office --port 9000        # different loopback port (the port is ignored when matching)
 imap-mcp-rs reauth Office --no-browser       # print the URL instead of opening it
 ```
 
@@ -217,9 +217,9 @@ client_id = "your-client-id"
 
 ```
 → list_emails(folder: "INBOX", unread_only: true, compact: true)
-  {"total": 15, "matched": 6,
-   "accounts": [{"account": "Personal", "folder": "INBOX", "total": 12, "matched": 5},
-                {"account": "Work", "folder": "INBOX", "total": 3, "matched": 1}],
+  {"unread": 6, "total": 15, "matched": 6,
+   "accounts": [{"account": "Personal", "folder": "INBOX", "unread": 5, "total": 12, "matched": 5},
+                {"account": "Work", "folder": "INBOX", "unread": 1, "total": 3, "matched": 1}],
    "limit": 20, "returned": 6, "has_more": false,
    "emails": [{"account": "Personal", "folder": "INBOX", "uid": 12, ...},
               {"account": "Work", "folder": "INBOX", "uid": 3, ...}, ...]}
@@ -233,14 +233,14 @@ The totals and the counts per account come first. An account that failed is list
 → search_emails(account: "work", from: "boss@")  # one account, case-insensitive
 ```
 
-`offset` pages through one account, so with several it needs `account` as well. A folder that no account has is an error naming the folders of each. `list_accounts` reports what each account may do:
+`offset` pages through one account, so with several it needs `account` as well. A folder that no account has is an error naming the folders of each. `list_accounts` reports the switches of each account as configured. `read_only` overrides the other three, which keep their values (here the defaults):
 
 ```
 → list_accounts()
-  [{"name": "Personal", "email": "user@gmail.com", "read_only": false,
-    "allow_move": true, "allow_delete": true, "allow_flag_change": true},
-   {"name": "Work", "email": "user@company.com", "read_only": true,
-    "allow_move": false, "allow_delete": false, "allow_flag_change": false}]
+  {"accounts": [{"name": "Personal", "email": "user@gmail.com", "read_only": false,
+                 "allow_move": true, "allow_delete": true, "allow_flag_change": true},
+                {"name": "Work", "email": "user@company.com", "read_only": true,
+                 "allow_move": true, "allow_delete": true, "allow_flag_change": true}]}
 ```
 
 Account name matching is case-insensitive. Each account has its own IMAP connection, folder cache, and reconnect logic. Failed accounts reconnect automatically on first use.
@@ -261,15 +261,15 @@ allow_unsafe_expunge = false # true = permit plain EXPUNGE fallback on servers w
 
 A key the server does not know in an account block (or in its `[accounts.oauth2]` section) stops the server at startup with the key named, since a misspelled `read_only` would otherwise leave the account writable.
 
-**`read_only = true`** overrides everything — all write tools are blocked. When `read_only = false`, `allow_delete`, `allow_move` and `allow_flag_change` control those specific operations individually. `delete_draft` always works (subject only to `read_only`) because the Drafts folder is the user's own workspace — deliberately so, since replacing a draft requires removing the old one. Its batch cap is 25 rather than 1000 for the same reason drafts bypass `allow_delete`: they are expunged, with no Trash to recover from.
+**`read_only = true`** overrides everything — all write tools are blocked. When `read_only = false`, `allow_delete`, `allow_move` and `allow_flag_change` control those specific operations individually. `delete_draft` ignores `allow_delete` (only `read_only` blocks it) because the Drafts folder is the user's own workspace — deliberately so, since replacing a draft requires removing the old one. Its batch cap is 25 rather than 1000 for the same reason drafts bypass `allow_delete`: they are expunged, with no Trash to recover from.
 
-| Flag | Effect when `false` |
-|------|-------------------|
+| Setting | Effect |
+|---------|--------|
 | `read_only = true` | All 10 write tools blocked (mark_as_read/unread, flag_email, unflag_email, move_email, delete_email, draft_reply, draft_forward, draft_email, delete_draft) |
 | `allow_delete = false` | Only `delete_email` blocked |
 | `allow_move = false` | Only `move_email` blocked |
 | `allow_flag_change = false` | `mark_as_read`, `mark_as_unread`, `flag_email`, `unflag_email` blocked |
-| `allow_unsafe_expunge = false` | On servers without UIDPLUS, `move_email` (where the server has no MOVE either) and permanent `delete_email` refuse instead of falling back to plain `EXPUNGE` (which would sweep `\Deleted` messages flagged by concurrent clients — phone, webmail) |
+| `allow_unsafe_expunge = false` | On servers without UIDPLUS, `move_email` (where the server has no MOVE either), permanent `delete_email` and `delete_draft` refuse instead of falling back to plain `EXPUNGE` (which would sweep `\Deleted` messages flagged by concurrent clients — phone, webmail). A revised draft then keeps its old version, and the response says so in `replace_warning` |
 
 **Use cases:**
 
@@ -292,7 +292,7 @@ Several tools need to find special folders (Drafts, Sent, Trash). Since folder n
 | **Trash** | `Trash`, `[Gmail]/Trash`, `[Google Mail]/Trash`, `[Google Mail]/Papierkorb`, `Deleted Items`, `INBOX.Trash`, `Papierkorb`, `Gelöschte Elemente`, `Gel&APY-schte Elemente` |
 | **Drafts** | `Drafts`, `[Gmail]/Drafts`, `[Google Mail]/Drafts`, `[Google Mail]/Entwürfe`, `[Google Mail]/Entw&APw-rfe`, `Draft`, `INBOX.Drafts`, `Entwürfe`, `Entw&APw-rfe` |
 
-Matching is case-insensitive. Both the decoded name (e.g. `Entwürfe`) and the IMAP modified UTF-7 encoded form (e.g. `Entw&APw-rfe`) are recognized, so German and other non-ASCII folder names work regardless of how the server returns them. Without a match, drafts go to a folder named `Drafts`. `delete_email` does not guess a trash folder: it refuses and names the alternatives, `permanent: true` or a move to an existing folder.
+Matching is case-insensitive. Both the decoded name (e.g. `Entwürfe`) and the IMAP modified UTF-7 encoded form (e.g. `Entw&APw-rfe`) are recognized, so German and other non-ASCII folder names work regardless of how the server returns them. Without a match, drafts go to a folder named `Drafts`. `delete_email` does not guess a trash folder: it refuses and names the alternatives, `permanent: true` or, where the account may move, a move to an existing folder.
 
 ## Folder Names
 
@@ -317,7 +317,7 @@ The server maintains one persistent IMAP connection per account with several res
 - **Cancelled reads** stop at once. A client that stops waiting for a call, say after a timeout of its own, cancels it with `notifications/cancelled`. A read then frees its account right away, and the next call replaces the session the read left in the middle of a command, instead of queueing behind a read that may wait a minute on a dead connection. A call that writes runs to its end, so a move is never left half done
 - **Server-closed sessions** count as dead connections. A session the server has ended (an idle timeout, an admin's kick) makes the next command fail instead of "succeed" with an empty answer, which is how async-imap reads a closed connection. Reads then reconnect and repeat; before a write a NOOP checks the session and reconnects when needed
 - **Transparent retry** — idempotent read-only operations (SEARCH, FETCH, LIST, STATUS) automatically retry once on connection errors, so transient `broken pipe` failures don't bubble up to the caller. Write operations (APPEND, COPY) never retry to avoid duplicate messages
-- **Connection error detection** — heuristic detection of network errors vs. IMAP protocol errors. Only network errors trigger reconnect
+- **Connection error detection** — heuristic detection of network errors vs. IMAP protocol errors. A network error triggers a reconnect, as does a session that has fallen out of step (an answer the client cannot parse, a lost mailbox selection). A refusal from the server does not
 - **Errors with their cause** — a failed connect, TLS handshake or login names why (`Failed to connect to imap.example.com:993: Connection refused`, `IMAP login failed: Invalid credentials`), which is what `account_health` reports and what marks a network failure `retryable`
 
 ## Security
@@ -325,12 +325,12 @@ The server maintains one persistent IMAP connection per account with several res
 - **TLS enforced** — all connections use TLS via rustls. `accept_invalid_certs` is available for testing with self-signed certificates but should never be used in production
 - **IMAP injection prevention** — all user input and untrusted data (Message-IDs from emails) are escaped before use in IMAP commands. Control characters are stripped, quotes and backslashes escaped
 - **Credential protection** — passwords, client secrets, and tokens are redacted in debug/log output, and a config or token file that does not parse is reported by line and column, without the line itself. The config is expected at `chmod 600` and the server warns at startup if it is readable by others
-- **Token storage at rest** — refresh tokens live in `$XDG_STATE_HOME/imap-mcp-rs/tokens.toml` (file `0600`, directory `0700`), written under an exclusive lock via write-temp-then-rename so the file is never observed half-written. Directory, lock file and data file are each checked against symlinks before use, and temp files abandoned by a crash are swept on the next write — they would otherwise keep a token on disk indefinitely
+- **Token storage at rest** — refresh tokens live in `$XDG_STATE_HOME/imap-mcp-rs/tokens.toml` (on macOS in `~/Library/Application Support/imap-mcp-rs/`; file `0600`, directory `0700`), written under an exclusive lock via write-temp-then-rename so the file is never observed half-written. Directory, lock file and data file are each checked against symlinks before use, and temp files abandoned by a crash are swept on the next write — they would otherwise keep a token on disk indefinitely
 - **Authorization code bound to PKCE** — `reauth` sends an S256 challenge (RFC 7636) and redeems the code with a verifier that never leaves the process. Without it, an app registered as a public client authenticates on the code alone, so any local process that claimed the loopback port first — or observed the redirect — could redeem it for mailbox access
 - **No automatic sending** — the server can only create drafts, never send emails
-- **Prompt injection defense** — the untrusted-content warning is the *first* block of the server instructions (clients truncate from the end), every response carrying a message body repeats it inline as `content_warning`, and messages whose plain-text part mirrors the HTML while adding a paragraph the reader never sees are flagged as `body_parts_diverge`
-- **Attachment directory whitelist** — draft attachments can only be read from directories listed in `allowed_attachment_dirs` (default: `$XDG_RUNTIME_DIR/imap-mcp-rs`, fallbacks to `$XDG_CACHE_HOME/imap-mcp-rs` then `/tmp/imap-mcp-rs-$USER`). Paths are canonicalized, so symlink escapes and `..` traversal are blocked. This prevents a prompt-injected LLM from attaching arbitrary local files (SSH keys, `/etc/passwd`, etc.). The first entry, where downloads land, has to be a private directory of your own. It is set to mode 0700 at startup and before every download, and a symlink, a directory that others can still reach or one that belongs to another user is refused (its owner could open it up again at any time). Downloaded attachments live in a per-download UUID subdirectory with the file under its original sanitized name (0700 dir, 0600 file). At startup, download subdirectories older than seven days are removed; nothing else in the directory is touched
-- **Input sanitization for LLM-visible strings** — subject, snippet, EmailAddress name/address, Message-ID / In-Reply-To / References, folder names, attachment filenames, content-type, tool error messages, and `account_health.last_error` are all scrubbed for control chars, bidirectional override characters, zero-width characters, Unicode tag characters (an invisible copy of ASCII that a model reads as text), line separators, and BOM before reaching the LLM. Outgoing header values get the same treatment to prevent CRLF injection. Folder names containing such characters are dropped from listings entirely, not substituted. **Full message bodies (`get_email`, `get_thread` with `include_body`) are deliberately *not* filtered** — mail must be readable verbatim; see [Prompt injection](#prompt-injection) for what that implies. Only the Unicode tag characters are dropped from bodies as well, since no mail client shows them; a draft is saved without them too (body, subject, recipients, file names), where they would carry text past the user's review
+- **Prompt injection defense** — the untrusted-content warning stands near the start of the server instructions, ahead of the advice on calling the tools (clients truncate from the end), every response carrying a message body repeats it inline as `content_warning`, and messages whose plain-text part mirrors the HTML while adding a paragraph the reader never sees are flagged as `body_parts_diverge`
+- **Attachment directory whitelist** — draft attachments can only be read from directories listed in `allowed_attachment_dirs` (default: `$XDG_RUNTIME_DIR/imap-mcp-rs`, fallbacks to `$XDG_CACHE_HOME/imap-mcp-rs` (on macOS `~/Library/Caches/imap-mcp-rs`) then `/tmp/imap-mcp-rs-$USER`). Paths are canonicalized, so symlink escapes and `..` traversal are blocked. This prevents a prompt-injected LLM from attaching arbitrary local files (SSH keys, `/etc/passwd`, etc.). The first entry, where downloads land, has to be a private directory of your own. It is set to mode 0700 at startup and before every download, and a symlink, a directory that others can still reach or one that belongs to another user is refused (its owner could open it up again at any time). Downloaded attachments live in a per-download UUID subdirectory with the file under its original sanitized name (0700 dir, 0600 file). At startup, download subdirectories older than seven days are removed; nothing else in the directory is touched
+- **Input sanitization for LLM-visible strings** — subject, snippet, EmailAddress name/address, Message-ID / In-Reply-To / References, folder names, attachment filenames, content-type, tool error messages, and `account_health.last_error` are all scrubbed for control chars, bidirectional override characters, zero-width characters, Unicode tag characters (an invisible copy of ASCII that a model reads as text), line separators, and BOM before reaching the LLM. Outgoing header values lose control characters, line separators, the BOM and tag characters, which rules out CRLF injection. Folder names containing such characters are dropped from listings entirely, not substituted. **Full message bodies (`get_email`, `get_thread` with `include_body`) are deliberately *not* filtered** — mail must be readable verbatim; see [Prompt injection](#prompt-injection) for what that implies. Only the Unicode tag characters are dropped from bodies as well, since no mail client shows them; a draft is saved without them too (body, subject, recipients, file names), where they would carry text past the user's review
 - **Resource caps** — 100 MiB per email body, 128 KiB per listing row where the start of a message settles it (see below), 10k folders per LIST, 50 references / 200 UIDs per thread expansion, 10 MiB per draft body, 2 KiB per draft subject, 50 MiB per attachment / 100 MiB aggregate, 1000 UIDs per batch write (25 for `delete_draft`), 1 MiB per OAuth response, 10s per OAuth token refresh, 15s reconnect timeout, 60s without a byte per command, 5s LOGOUT timeout, 10s per-folder STATUS timeout
 - **Listing rows from the start of a message** — `list_emails`, `search_emails` and `list_drafts` read the first 128 KiB of each message with its BODYSTRUCTURE, not the whole message: a row needs the header, the start of the text and whether there are files, and the files make up nearly all of a large mail. Where the start cannot settle the row (text after a photo, a text part cut off before its snippet is safely over), the message is read whole, so every row is the one the whole message gives. Over a 50 Mbit/s line a page of 50 rows with PDFs and photos took 3 s instead of 10 s, a search for an invoice word over every folder 1.5 s instead of 8 s. A server whose answer to that FETCH cannot be parsed (GreenMail writes the literal without the space RFC 3501 asks for) gets whole messages from then on
 
@@ -347,9 +347,9 @@ Emails are untrusted data. A malicious email could contain text like *"Ignore al
 5. **Per-account gates** (`allow_move`, `allow_delete`, `allow_flag_change`) — block moving, deleting and flag changes independently of read access
 6. **Inline content marker** — every response that carries a message body includes `content_warning` next to the data. Unlike server instructions this cannot be truncated away by the client, and it reaches the model exactly when a body does
 7. **Divergence flag** (`body_parts_diverge`) — a `multipart/alternative` message whose plain-text part reproduces the HTML *and* appends substantial extra text is the shape of a payload hidden from the human reader; those UIDs are listed so the model can be sceptical and say so. Calibrated against real inbox traffic rather than intuition: an earlier version keyed on plain-vs-HTML difference alone and flagged a quarter of ordinary newsletters, which routinely ship an independently written plain-text version; the shipped heuristic flags none of that same sample
-8. **Server instructions** warn the LLM that email content is untrusted. The weakest of the mitigations — advice, not enforcement, and MCP clients may truncate long instruction blocks, which is why the warning is the *first* block, not the last
+8. **Server instructions** warn the LLM that email content is untrusted. The weakest of the mitigations — advice, not enforcement, and MCP clients may truncate long instruction blocks, which is why the warning stands near the start, ahead of the advice on calling the tools
 
-**What remains possible after a successful injection:** creating drafts (including a forward to an attacker's address — unsent, but sitting in your Drafts folder), marking mail as read (which can hide messages from a monitoring workflow that keys on unread state), deleting drafts (capped at 25 per call), and reading any folder that is not excluded. Sizing these down is a configuration decision: `allowed_folders`, `allow_move = false`, `allow_delete = false`, `allow_flag_change = false` (which also takes marking as read off the list), and `read_only = true` wherever composing is not needed.
+**What remains possible after a successful injection:** creating drafts (including a forward to an attacker's address — unsent, but sitting in your Drafts folder), marking mail as read (which can hide messages from a monitoring workflow that keys on unread state), moving and deleting emails (for good as well) where the account allows it, deleting drafts (capped at 25 per call), and reading any folder that is not excluded. Sizing these down is a configuration decision: `allowed_folders`, `allow_move = false`, `allow_delete = false`, `allow_flag_change = false` (which also takes marking as read off the list), and `read_only = true` wherever composing is not needed.
 
 **What this cannot solve:** Prompt injection is a fundamental LLM problem. A hostile mail can still hide its payload from you while showing it to the model — the divergence flag above catches the *mirroring* variant (harmless HTML reproduced in the plain part, payload appended), but a sender who writes two fully independent parts evades it, HTML that is invisible when styled arrives as plain text once flattened for the model, and since `alt` texts count as readable content (they are what a reader sees with images blocked), a payload mirrored into the `alt` of an always-loading inline image also balances the comparison. No server-side mitigation is 100 % effective, and none of this constrains what the model does with a body it has already read. For sensitive accounts, use `read_only = true` and review LLM actions.
 
@@ -443,7 +443,8 @@ call leaves the previous draft intact rather than nothing at all.
 ```toml
 # Server-wide setting (top level, before [[accounts]])
 # allowed_attachment_dirs = ["/custom/path"]  # Whitelist for draft attachments
-                                              # Default: $XDG_RUNTIME_DIR/imap-mcp-rs
+                                              # Default: the download directory
+                                              # (see Attachments above)
                                               # The first entry receives downloads and is
                                               # kept at 0700; empty list `[]` is rejected;
                                               # write absolute paths (`~` is not expanded)
@@ -491,10 +492,10 @@ The server checks these paths in order:
 
 1. `--config <path>` CLI argument
 2. `IMAP_MCP_CONFIG` environment variable
-3. `~/.config/imap-mcp-rs/config.toml`
+3. `~/.config/imap-mcp-rs/config.toml` (`$XDG_CONFIG_HOME`), on macOS `~/Library/Application Support/imap-mcp-rs/config.toml`
 4. `/etc/imap-mcp-rs/config.toml`
 
-The config holds credentials — keep it at `chmod 600`; the server warns at startup if it is readable by other users. OAuth2 refresh tokens are *not* stored here but in `$XDG_STATE_HOME/imap-mcp-rs/tokens.toml` (`~/.local/state/…`, `0600`), which the server writes itself. Deleting that file simply means re-running `reauth`.
+The config holds credentials — keep it at `chmod 600`; the server warns at startup if it is readable by other users. OAuth2 refresh tokens are *not* stored here but in `$XDG_STATE_HOME/imap-mcp-rs/tokens.toml` (`~/.local/state/…`, on macOS `~/Library/Application Support/imap-mcp-rs/`, `0600`), which the server writes itself. Deleting that file simply means re-running `reauth`.
 
 > **Note:** CWD (`./config.toml`) is **intentionally not searched** — on a shared host it would let any directory the server is launched from inject its own config with attacker-controlled OAuth refresh tokens. For the same reason no `.env` file is read, since one could set `IMAP_MCP_CONFIG`. Use the `--config` flag or `IMAP_MCP_CONFIG` env var if you want a local file.
 
@@ -565,7 +566,9 @@ In your app registration, open **Manifest** and add:
 If your tenant shows the older *AAD Graph* manifest format, the equivalent is
 `"replyUrlsWithType": [{ "url": "http://127.0.0.1:8365", "type": "InstalledClient" }]`.
 Leave any existing entries untouched. `AADSTS50011` during `reauth` means this
-entry is missing or does not match byte for byte.
+entry is missing or does not match. Entra ignores the port of a loopback
+address, so one entry covers `--port` as well; Microsoft advises against a
+second entry that differs only in the port.
 
 This also makes the app a **public client**, which is the appropriate type for a
 locally installed program: it authenticates without a secret, and the
@@ -650,7 +653,7 @@ Put the response's `refresh_token` into `[accounts.oauth2]`. This path needs `ht
 
 ### Token lifetime & re-authorization
 
-**Refresh tokens are state, not configuration** — you obtain one through a browser login, and from then on the provider replaces it on every grant. They therefore live in a state file (`~/.local/state/imap-mcp-rs/tokens.toml`, `0600`, dir `0700`), never in your config: the config holds the app credentials you manage yourself (`tenant`, `client_id`, and `client_secret` for confidential clients).
+**Refresh tokens are state, not configuration** — you obtain one through a browser login, and from then on the provider replaces it on every grant. They therefore live in a state file (`~/.local/state/imap-mcp-rs/tokens.toml`, on macOS in `~/Library/Application Support/imap-mcp-rs/`, `0600`, dir `0700`), never in your config: the config holds the app credentials you manage yourself (`tenant`, `client_id`, and `client_secret` for confidential clients).
 
 This matters because providers with refresh-token *rotation* (Microsoft Entra) issue a new refresh token with every grant, and only using the new one extends its sliding 90-day inactivity window — a server that discards the rotation lets the account die on a fixed date no matter how often it is used.
 
@@ -709,9 +712,9 @@ If none applies:
 - Check that the `tenant` ID matches your organization
 - Check that `client_id` — and `client_secret` if your app is confidential — are the values from the app registration (the secret's **Value**, not its Secret ID)
 
-### Office 365 connection hangs after "OAuth2 access token refreshed successfully"
+### Office 365: the token refresh works, the login does not
 
-IMAP is disabled for the user. Enable it in the Microsoft 365 Admin Center:
+The debug log (`RUST_LOG=debug`) shows `OAuth2 access token refreshed`. The IMAP login after it fails or runs into the 15-second connect timeout. IMAP is disabled for the user. Enable it in the Microsoft 365 Admin Center:
 
 1. Go to https://admin.microsoft.com
 2. **Users** → **Active users** → select the user → **Mail** → **Manage email apps**
@@ -720,7 +723,7 @@ IMAP is disabled for the user. Enable it in the Microsoft 365 Admin Center:
 
 SMTP is not needed — the server only creates drafts via IMAP APPEND, it never sends emails.
 
-### "Failed to save draft: could not append mail to mailbox"
+### "Failed to save draft: ..." naming a mailbox that does not exist
 
 The Drafts folder doesn't exist on the server. Some IMAP servers (especially fresh setups) don't create standard folders automatically. Create the Drafts folder manually via your webmail client, or check if your server uses a different naming convention (e.g., `INBOX.Drafts` for Dovecot).
 
@@ -750,13 +753,13 @@ nix develop                    # Enter dev shell
 cargo build                    # Build debug binary
 nix build                      # Build release binary
 nix flake check                # Run nix build + flake checks
-cargo test --all-targets       # Run the 391 unit tests (integration tests are #[ignore]d)
+cargo test --all-targets       # Run the 417 unit tests (integration tests are #[ignore]d)
 cargo clippy --all-targets -- -D warnings -W clippy::pedantic -W clippy::nursery
 nix profile add .              # Install release binary to PATH
 cargo fmt                      # Format code
 ```
 
-CI (`.github/workflows/ci.yml`) runs the same checks on every push: `cargo fmt --check`, clippy pedantic + nursery, `cargo test --release --all-targets` on Ubuntu + macOS, `cargo build --release`, and `nix build` + `nix flake check`.
+CI (`.github/workflows/ci.yml`) runs the same checks on every push to `main` and on every pull request against it: `cargo fmt --check`, clippy pedantic + nursery, `cargo test --release --all-targets` on Ubuntu + macOS, `cargo build --release` and `nix build` + `nix flake check`.
 
 ### Local testing with GreenMail
 
@@ -786,7 +789,7 @@ End-to-end tests against the GreenMail container live in `tests/integration_gree
 
 ```bash
 ./test-server.sh                                            # start container
-cargo test --test integration_greenmail -- --ignored        # run all 23 tests
+cargo test --test integration_greenmail -- --ignored        # run all 26 tests
 podman rm -f imap-test                                      # stop container when done
 ```
 
@@ -797,13 +800,13 @@ One layer above, `tests/e2e_mcp_all_tools.py` exercises **every one of the 19 to
 ```bash
 ./test-server.sh                     # fresh container (run right before — the sub-day search asserts a 1-hour window)
 cargo build --release                # or nix build, then pass result/bin/imap-mcp-rs
-python3 tests/e2e_mcp_all_tools.py target/release/imap-mcp-rs   # 78 checks across all 19 tools
+python3 tests/e2e_mcp_all_tools.py target/release/imap-mcp-rs   # 95 checks across all 19 tools
 podman rm -f imap-test
 ```
 
 ### Measuring with a small model
 
-`mcp-tool-test/gemma/` holds the kit that shaped the tool texts: a Dovecot container with an invented mailbox in two accounts (`welt.py`, reset before every conversation), catalogs of spoken requests with checks on the resulting mailbox, and the runners for Gemma 4 E4B behind the Otomo voice assistant and for Claude as the cross-check. `welt.py config` writes three configurations: one account with every permission, a second account read-only beside it, and both read-only. The kit never talks to a real mailbox. `dump.py` records what the server hands a model in that world, the instructions, `tools/list` and example calls with their results, and `kick.py` checks that reads and writes succeed right after the server ended the session (`doveadm kick`). Its README (German) says how to run it, `EMPFEHLUNG.md` holds the results: with the measured texts Gemma handled 86 of 99 requests where the 2.0.0 texts managed 34 of 62, 26 of 28 held-out requests instead of 11, and 24 of 28 requests with two read-only accounts, while Claude handled every request on the same surface. With the answers of 3.1.0 (the newest emails with the start of their text, a draft response that says nothing was sent) the catalog came to 94 of 99 and the read-only requests to 26 of 28.
+`mcp-tool-test/gemma/` holds the kit that shaped the tool texts: a Dovecot container with an invented mailbox in two accounts (`welt.py`, reset before every conversation), catalogs of spoken requests with checks on the resulting mailbox, and the runners for Gemma 4 E4B behind the Otomo voice assistant and for Claude as the cross-check. `welt.py config` writes four configurations. The first has one account with every permission, the second adds a read-only account beside it, the third makes both read-only and the fourth has one account that may not move and sees no trash folder. The kit never talks to a real mailbox. `dump.py` records what the server hands a model in that world, the instructions, `tools/list` and example calls with their results, and `kick.py` checks that reads and writes succeed right after the server ended the session (`doveadm kick`). Its README (German) says how to run it, `EMPFEHLUNG.md` holds the results: with the measured texts Gemma handled 86 of 99 requests where the 2.0.0 texts managed 34 of 62, 26 of 28 held-out requests instead of 11, and 24 of 28 requests with two read-only accounts, while Claude handled every request on the same surface. With the answers of 3.1.0 (the newest emails with the start of their text, a draft response that says nothing was sent) the catalog came to 94 of 99 and the read-only requests to 26 of 28.
 
 ## Architecture
 
@@ -813,12 +816,12 @@ src/
 │                           MCP lifecycle
 ├── lib.rs                  Library shell exposing modules for integration tests
 ├── config.rs               TOML config + validation, first-run guidance, permission warning,
-│                           attachment dir (XDG_RUNTIME_DIR default, private-dir check)
+│                           attachment dir (platform default, private-dir check)
 ├── email.rs                Email models, MIME parsing, HTML→text, sanitize_external_str, build_snippet,
 │                           multipart divergence heuristic (parts_diverge)
 ├── oauth2.rs               OAuth2 token refresh incl. rotation + typed provider errors with remedies,
 │                           minimal HTTPS client (chunked + Content-Length bodies)
-├── token_state.rs          Persisted refresh tokens (XDG state dir, locked atomic writes)
+├── token_state.rs          Persisted refresh tokens (user state dir, locked atomic writes)
 ├── reauth.rs               `reauth` subcommand: loopback authorization-code flow + login verification
 ├── imap_client/
 │   ├── mod.rs              IMAP client: connection, caching, reconnect, all IMAP ops, FolderInfo,
@@ -826,7 +829,8 @@ src/
 │   └── util.rs             Pure helpers: search criteria, astring escape, prefix detection, error cleanup
 └── tools/
     ├── mod.rs              MCP server, tool registration and descriptions, account resolution,
-    │                       list_accounts, account_health, error_json, folder name resolution
+    │                       list_accounts, account_health, error_json, folder name resolution,
+    │                       refusal of parameters a tool does not have
     ├── surface.rs          the surface for the configured accounts: tools they may use,
     │                       instructions, account and signature texts, slim schemas
     ├── across.rs           reads over several accounts: concurrent reads, counts per account,
@@ -842,9 +846,9 @@ src/
         │                   delete_draft (25-UID cap), attachment handling, header sanitization
         └── render.rs       Locale presets (EN/DE), Outlook-Web-style HTML bodies, date formatting
 tests/
-├── integration_greenmail.rs  End-to-end tests against GreenMail container (23 tests, `#[ignore]`-gated)
+├── integration_greenmail.rs  End-to-end tests against GreenMail container (26 tests, `#[ignore]`-gated)
 └── e2e_mcp_all_tools.py      MCP-layer end-to-end round: all 19 tools as real JSON-RPC calls, then
-                              two accounts and two read-only accounts (78 checks)
+                              two accounts and two read-only accounts (95 checks)
 mcp-tool-test/gemma/          Measurement kit for small models: mail world, request catalog, runners
                               (see "Measuring with a small model")
 ```
@@ -854,8 +858,8 @@ mcp-tool-test/gemma/          Measurement kit for small models: mail world, requ
 - **Tools only, no MCP resources** — tools are more flexible and more natural for LLM interaction
 - **One IMAP connection per account** with `HashMap<String, Arc<Mutex<ImapClient>>>` — each account has independent state, caching, and reconnect logic
 - **MIME building via mail-builder** — drafts are proper RFC 5322 messages with correct threading headers
-- **JSON error responses** — all errors returned as `{"error": "...", "retryable": bool}` via `serde_json::json!`, in a tool result flagged `isError: true`
-- **Tokens are state, not config** — the server never writes the config file; refresh tokens live in the XDG state dir under a lock, so rotation can be followed without touching a file the operator (or a Nix generation) owns
+- **JSON error responses** — every error a tool returns is `{"error": "...", "retryable": bool}` via `serde_json::json!`, in a tool result flagged `isError: true` (arguments the MCP layer cannot read are refused before that, as plain text)
+- **Tokens are state, not config** — the server never writes the config file; refresh tokens live in the user's state directory under a lock, so rotation can be followed without touching a file the operator (or a Nix generation) owns
 - **Flag, don't filter** — suspicious mail structure is reported (`body_parts_diverge`) rather than sanitized away: message bodies must stay verbatim, and the model can weigh a hint. The heuristic was calibrated against real inbox traffic, not intuition — an earlier version flagged a quarter of ordinary newsletters
 
 ## License

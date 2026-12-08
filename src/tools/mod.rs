@@ -85,6 +85,10 @@ pub struct ImapMcpServer {
     tool_router: ToolRouter<Self>,
     /// What the handshake sends, built for the configured accounts.
     instructions: String,
+    /// Every parameter each tool takes, also those the served schema leaves
+    /// out (an alias, `account` with one account): what a call may send
+    /// without being refused (see [`Self::unknown_parameters`]).
+    parameters: HashMap<String, Vec<String>>,
 }
 
 impl ImapMcpServer {
@@ -92,6 +96,12 @@ impl ImapMcpServer {
     /// accounts allow (see `surface.rs`).
     pub fn new(config: ServerConfig, clients: HashMap<String, Arc<Mutex<ImapClient>>>) -> Self {
         let mut tool_router = Self::tool_router();
+        // Taken before `apply` hides what a model need not see.
+        let parameters = tool_router
+            .map
+            .iter()
+            .map(|(name, route)| (name.to_string(), property_names(&route.attr.input_schema)))
+            .collect();
         surface::apply(&mut tool_router, &config);
         let instructions = surface::instructions(&config);
         Self {
@@ -99,7 +109,84 @@ impl ImapMcpServer {
             clients,
             tool_router,
             instructions,
+            parameters,
         }
+    }
+
+    /// The refusal of a call to `tool` that sends a parameter the tool does
+    /// not have, `None` when every argument is known. Ignored, such a
+    /// parameter did nothing without a word: `list_emails` with `since`
+    /// listed the newest emails of every date. A `null` is let through, it
+    /// asks for nothing. The refusal names the tool's parameters and, where
+    /// exactly one other tool has the parameter, that tool. A tool this
+    /// configuration does not serve is rmcp's to refuse, by its name.
+    fn unknown_parameters(
+        &self,
+        tool: &str,
+        arguments: &rmcp::model::JsonObject,
+    ) -> Option<String> {
+        use std::fmt::Write as _;
+        if !self.tool_router.map.contains_key(tool) {
+            return None;
+        }
+        let accepted = self.parameters.get(tool)?;
+        let unknown: Vec<String> = arguments
+            .iter()
+            .filter(|(key, value)| !value.is_null() && !accepted.contains(key))
+            // Echoed back, so bounded: the name is the caller's.
+            .map(|(key, _)| key.chars().take(64).collect())
+            .collect();
+        if unknown.is_empty() {
+            return None;
+        }
+        let served = |name: &str| {
+            self.tool_router
+                .map
+                .get(name)
+                .map_or_default(|route| property_names(&route.attr.input_schema))
+        };
+        let names: Vec<&str> = unknown.iter().map(String::as_str).collect();
+        let own = served(tool);
+        let mut message = format!(
+            "{tool} has no parameter{} {}.",
+            if names.len() > 1 { "s" } else { "" },
+            surface::either(&names, "and")
+        );
+        if own.is_empty() {
+            message.push_str(" It takes none.");
+        } else {
+            let _ = write!(message, " Its parameters: {}.", own.join(", "));
+        }
+        let mut elsewhere: Vec<(String, Vec<&str>)> = Vec::new();
+        for key in &names {
+            let mut having = self
+                .tool_router
+                .map
+                .keys()
+                .filter(|name| name.as_ref() != tool && served(name).iter().any(|p| p == key));
+            if let (Some(other), None) = (having.next(), having.next()) {
+                match elsewhere
+                    .iter_mut()
+                    .find(|(name, _)| name == other.as_ref())
+                {
+                    Some((_, keys)) => keys.push(key),
+                    None => elsewhere.push((other.to_string(), vec![key])),
+                }
+            }
+        }
+        for (other, keys) in elsewhere {
+            let _ = write!(
+                message,
+                " {} {} of {other}.",
+                surface::either(&keys, "and"),
+                if keys.len() > 1 {
+                    "are parameters"
+                } else {
+                    "is a parameter"
+                }
+            );
+        }
+        Some(message)
     }
 
     /// Resolve an account name to its config and client.
@@ -588,11 +675,22 @@ impl ServerHandler for ImapMcpServer {
     /// session it left in the middle of a command. A call that writes runs
     /// to its end: stopped between its commands, a move could leave the
     /// copy without removing the original.
+    ///
+    /// A call with a parameter its tool does not have is refused before it
+    /// runs (see `ImapMcpServer::unknown_parameters`).
     async fn call_tool(
         &self,
         request: rmcp::model::CallToolRequestParams,
         context: rmcp::service::RequestContext<rmcp::RoleServer>,
     ) -> Result<rmcp::model::CallToolResponse, rmcp::ErrorData> {
+        if let Some(refusal) = request
+            .arguments
+            .as_ref()
+            .and_then(|arguments| self.unknown_parameters(&request.name, arguments))
+        {
+            use rmcp::handler::server::tool::IntoCallToolResult as _;
+            return ToolResult::Err(error_json(&refusal)).into_call_tool_result();
+        }
         let cancelled = context.ct.clone();
         let reads = self.tool_router.get(&request.name).is_some_and(only_reads);
         let call = self
@@ -625,6 +723,14 @@ impl ServerHandler for ImapMcpServer {
             ))
             .with_instructions(self.instructions.clone())
     }
+}
+
+/// The names of the parameters `schema` describes, in its order.
+fn property_names(schema: &rmcp::model::JsonObject) -> Vec<String> {
+    schema
+        .get("properties")
+        .and_then(serde_json::Value::as_object)
+        .map_or_default(|properties| properties.keys().cloned().collect())
 }
 
 /// Whether a tool only reads, as its annotations tell the client.
@@ -700,6 +806,152 @@ mod tests {
         let err = multi.resolve_client(Some("")).unwrap_err();
         assert!(err.contains("Available: Acct0, Acct1"), "{err}");
         assert!(!err.contains("not found"), "{err}");
+    }
+
+    fn arguments(value: serde_json::Value) -> rmcp::model::JsonObject {
+        match value {
+            serde_json::Value::Object(object) => object,
+            other => panic!("not an object: {other}"),
+        }
+    }
+
+    /// A parameter a tool does not have is refused, not ignored: on
+    /// 07.12.2026 `list_emails` with `since` listed the newest emails of
+    /// every date without a word. The refusal names what the tool takes and
+    /// the one other tool that has the parameter; a `null` asks for nothing
+    /// and passes, and so do the parameters the schema leaves out.
+    #[test]
+    fn unknown_parameters_are_refused_with_what_the_tool_takes() {
+        use serde_json::json;
+        let server = server_with_accounts(1);
+        let refusal =
+            |tool: &str, args: serde_json::Value| server.unknown_parameters(tool, &arguments(args));
+        assert_eq!(
+            refusal(
+                "list_emails",
+                json!({"folder": "INBOX", "since": "2026-12-07"})
+            )
+            .as_deref(),
+            Some(
+                "list_emails has no parameter since. Its parameters: folder, unread_only, limit, \
+                 offset, group_by_thread, compact. since is a parameter of search_emails."
+            )
+        );
+        assert_eq!(
+            refusal("list_emails", json!({"folder": "INBOX", "since": null})),
+            None
+        );
+        // Left out of the served schema, still taken: `account` with one
+        // account, and the alias `unread_only` of search_emails.
+        assert_eq!(
+            refusal(
+                "get_email",
+                json!({"account": "Acct0", "folder": "INBOX", "uid": 1})
+            ),
+            None
+        );
+        assert_eq!(refusal("search_emails", json!({"unread_only": true})), None);
+        // A parameter many tools have names none of them.
+        assert_eq!(
+            refusal(
+                "draft_email",
+                json!({"folder": "Drafts", "to": ["a@example.com"]})
+            )
+            .as_deref(),
+            Some(
+                "draft_email has no parameter folder. Its parameters: to, subject, body, cc, bcc, \
+                 attachments, replaces_uid."
+            )
+        );
+        assert_eq!(
+            refusal("list_accounts", json!({"a": 1, "b": 2})).as_deref(),
+            Some("list_accounts has no parameters a and b. It takes none.")
+        );
+        let several = server_with_accounts(2);
+        let refused = several
+            .unknown_parameters(
+                "get_email",
+                &arguments(
+                    json!({"account": "Acct0", "folder": "INBOX", "uid": 1, "message_id": "<x@y>"}),
+                ),
+            )
+            .expect("refused");
+        assert_eq!(
+            refused,
+            "get_email has no parameter message_id. Its parameters: account, folder, uid, \
+             include_html. message_id is a parameter of search_emails."
+        );
+        // An unknown tool is rmcp's to answer, and so is one this
+        // configuration does not serve: "it takes none" would be wrong.
+        assert_eq!(
+            server.unknown_parameters("no_such_tool", &arguments(json!({"x": 1}))),
+            None
+        );
+        let config: ServerConfig = toml::from_str(
+            "[[accounts]]\nname = \"Nur\"\nhost = \"127.0.0.1\"\nport = 1\n\
+             username = \"u@h\"\npassword = \"p\"\nread_only = true\n",
+        )
+        .unwrap();
+        let reading = ImapMcpServer::new(config, HashMap::new());
+        assert_eq!(
+            reading.unknown_parameters("draft_email", &arguments(json!({"folder": "Drafts"}))),
+            None
+        );
+    }
+
+    /// The refusal reaches the client the way every failed call does: a
+    /// tool result flagged `isError`, with `retryable: false`, before any
+    /// IMAP traffic (the account here has no server at all).
+    #[tokio::test]
+    async fn an_unknown_parameter_is_refused_as_a_failed_call() {
+        use rmcp::ServiceExt as _;
+        use serde_json::json;
+        use tokio::io::AsyncBufReadExt as _;
+
+        let server = server_with_accounts(1);
+        let (ours, theirs) = tokio::io::duplex(1 << 16);
+        tokio::spawn(async move {
+            if let Ok(service) = server.serve(theirs).await {
+                let _ = service.waiting().await;
+            }
+        });
+        let (read, mut write) = tokio::io::split(ours);
+        let mut lines = tokio::io::BufReader::new(read).lines();
+        send_line(
+            &mut write,
+            json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+                "protocolVersion": "2025-06-18", "capabilities": {},
+                "clientInfo": {"name": "t", "version": "1"}}}),
+        )
+        .await;
+        lines
+            .next_line()
+            .await
+            .unwrap()
+            .expect("initialize answered");
+        send_line(
+            &mut write,
+            json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        )
+        .await;
+        send_line(
+            &mut write,
+            json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
+                "name": "list_emails", "arguments": {"folder": "INBOX", "since": "2026-12-07"}}}),
+        )
+        .await;
+        let answer: serde_json::Value =
+            serde_json::from_str(&lines.next_line().await.unwrap().expect("answered")).unwrap();
+        assert_eq!(answer["result"]["isError"], true, "{answer}");
+        let text = answer["result"]["content"][0]["text"].as_str().unwrap();
+        let payload: serde_json::Value = serde_json::from_str(text).unwrap();
+        assert_eq!(payload["retryable"], false, "{payload}");
+        assert!(
+            payload["error"]
+                .as_str()
+                .is_some_and(|e| e.starts_with("list_emails has no parameter since.")),
+            "{payload}"
+        );
     }
 
     /// `list_accounts` promises what each account may do, so the response

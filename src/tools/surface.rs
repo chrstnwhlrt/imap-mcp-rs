@@ -339,7 +339,7 @@ pub fn instructions(config: &ServerConfig) -> String {
 const INSTRUCTIONS_BUDGET: usize = 1000;
 
 /// `a, b and c`, with `and` or `or`.
-fn either(words: &[&str], conjunction: &str) -> String {
+pub(super) fn either(words: &[&str], conjunction: &str) -> String {
     match words {
         [] => String::new(),
         [one] => (*one).to_string(),

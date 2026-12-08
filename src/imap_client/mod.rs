@@ -334,7 +334,8 @@ const ROW_PREFIX_BYTES: usize = 128 * 1024;
 /// BODYSTRUCTURE, which says what a cut-off message holds beyond them.
 /// INTERNALDATE feeds the sub-day `since`/`before` cut: IMAP's own
 /// SINCE/BEFORE are day-granular, so the exact bound is applied client-side
-/// against the arrival timestamp (not the sender-controlled Date header).
+/// against the arrival timestamp (not the sender-controlled Date header; in
+/// a sent folder that header, see [`PostFetchFilter::by_date_header`]).
 const ROW_FETCH_ITEMS: &str =
     "(UID FLAGS INTERNALDATE RFC822.SIZE BODYSTRUCTURE BODY.PEEK[]<0.131072>)";
 
@@ -348,6 +349,29 @@ const SUMMARY_FETCH_ITEMS: &str = "(BODY.PEEK[] FLAGS UID INTERNALDATE)";
 /// One message in full: INTERNALDATE stands in for a missing Date header
 /// (see [`dated`]).
 const MESSAGE_FETCH_ITEMS: &str = "(BODY.PEEK[] FLAGS INTERNALDATE)";
+/// The headers of one message (see [`ImapClient::get_headers`]).
+const HEADER_FETCH_ITEMS: &str = "(UID FLAGS BODY.PEEK[HEADER])";
+
+/// From how many matches a search in a sent folder first asks the server
+/// for the emails its time bounds keep in any case (see
+/// [`PostFetchFilter::certain_keys`]). Exchange took about 6.5 ms to hand
+/// out the Date header of an email, and a SEARCH a few tenths of a second:
+/// below this, reading the headers costs less.
+const CERTAIN_SEARCH_FROM: usize = 50;
+
+/// The days the SENTSINCE and SENTBEFORE of [`PostFetchFilter::certain_keys`]
+/// stay between. Dovecot (2.3.21) keeps the date of the Date header as an
+/// unsigned count of seconds in 32 bits. An email without a date it can
+/// read counts as 1 January 1970, and a date outside 1970 to 7 February
+/// 2106 wraps around: one from 14 December 1901 to 1969 lands after
+/// 19 January 2038. These days leave both out, since this server cuts such
+/// an email elsewhere (at its arrival, at its own date). A date before
+/// 14 December 1901 or after 7 February 2106 can land between them, and no
+/// SEARCH key tells it from an email sent on that day: it can then count as
+/// certain, so `matched` counts it while the cut on its row leaves it out.
+/// Accepted, since no mail program dates an email it sends that far off.
+const FIRST_CERTAIN_DAY: jiff::civil::Date = jiff::civil::date(1970, 1, 2);
+const LAST_CERTAIN_DAY: jiff::civil::Date = jiff::civil::date(2038, 1, 1);
 
 /// A parsed message whose `date` falls back to its arrival time
 /// (INTERNALDATE) when it has no usable Date header. Without one a message
@@ -376,7 +400,7 @@ fn dated(mut email: EmailFull, fetch: &Fetch) -> EmailFull {
 /// owns the `.to_lowercase()` so the per-mail work folds only the message.
 /// `all` terms are AND-combined; each `any` group must have at least one
 /// member present (groups themselves AND-combine).
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct BodyTextFilter {
     pub all: Vec<String>,
     pub any: Vec<Vec<String>>,
@@ -416,6 +440,7 @@ impl BodyTextFilter {
             .iter()
             .chain(email.to.iter())
             .chain(email.cc.iter())
+            .chain(email.bcc.iter())
         {
             if let Some(name) = &addr.name {
                 hay.push_str(&name.to_lowercase());
@@ -433,14 +458,20 @@ impl BodyTextFilter {
 /// full-text criteria the server could not take, and the sub-day part of
 /// `since`/`before` (IMAP's own operators are day-granular; the widened
 /// server window is cut exactly here, against INTERNALDATE — the arrival
-/// time, deliberately not the sender-controlled `Date` header).
-#[derive(Debug, Default)]
+/// time, deliberately not the sender-controlled `Date` header), or in a
+/// sent folder against that header (see [`Self::by_date_header`]).
+#[derive(Debug, Default, Clone)]
 pub struct PostFetchFilter {
     pub body: BodyTextFilter,
-    /// Keep messages whose INTERNALDATE is at or after this Unix second.
+    /// Keep messages whose INTERNALDATE (with [`Self::date_header`]: whose
+    /// Date header) is at or after this Unix second.
     pub internal_since_unix: Option<i64>,
-    /// Keep messages whose INTERNALDATE is strictly before this Unix second.
+    /// Keep messages whose INTERNALDATE (with [`Self::date_header`]: whose
+    /// Date header) is strictly before this Unix second.
     pub internal_before_unix: Option<i64>,
+    /// The bounds cut against the `Date` header, where the message has a
+    /// usable one, instead of INTERNALDATE (see [`Self::by_date_header`]).
+    pub date_header: bool,
 }
 
 impl PostFetchFilter {
@@ -449,7 +480,35 @@ impl PostFetchFilter {
         body: BodyTextFilter::EMPTY,
         internal_since_unix: None,
         internal_before_unix: None,
+        date_header: false,
     };
+
+    /// The filter for a sent folder: its bounds cut at the time an email
+    /// was sent, its `Date` header, which is also what its row shows as
+    /// `date`. The arrival time says something else there: Exchange keeps
+    /// the INTERNALDATE of the draft an email was sent from, so two emails
+    /// sent at 17:20 carried 15:38, when their drafts were written, and a
+    /// search from 16:30 on found neither. The user's own mail program
+    /// writes the header, not a stranger.
+    #[must_use]
+    pub fn by_date_header(&self) -> Self {
+        Self {
+            date_header: true,
+            ..self.clone()
+        }
+    }
+
+    /// The instant a bound cuts `fetch` at: its arrival, or with
+    /// [`Self::date_header`] the `Date` of the header fields the fetch
+    /// carries, its arrival where it has none (as the row's `date`).
+    fn instant_of(&self, fetch: &Fetch) -> Option<i64> {
+        let arrival = fetch.internal_date().map(|d| d.timestamp());
+        if self.date_header {
+            fetch.header().and_then(email::header_date_unix).or(arrival)
+        } else {
+            arrival
+        }
+    }
 
     pub const fn is_empty(&self) -> bool {
         self.body.is_empty()
@@ -459,9 +518,63 @@ impl PostFetchFilter {
 
     /// Whether any sub-day time bound is present — the part the server's
     /// day-granular SINCE/BEFORE cannot express, resolved on a lightweight
-    /// `(UID INTERNALDATE)` round before counting and paging.
+    /// `(UID INTERNALDATE)` round (in a sent folder with the Date header
+    /// where one SEARCH more does not settle it, see [`Self::certain_keys`])
+    /// before counting and paging.
     const fn has_time_bounds(&self) -> bool {
         self.internal_since_unix.is_some() || self.internal_before_unix.is_some()
+    }
+
+    /// The SEARCH keys under which an email of a sent folder passes the time
+    /// bounds whatever zone its day is counted in; `None` without a time
+    /// bound and outside a sent folder. SENTSINCE and SENTBEFORE compare the
+    /// day of the Date header in the writer's zone, SINCE and BEFORE the day
+    /// of the arrival in the server's. In a zone from -12:00 to +14:00 an
+    /// email dated two days after the UTC day of `since` was sent after it,
+    /// and one dated before the day before the UTC day of `before` was sent
+    /// before it. The arrival has to lie beyond the bound as well: where this
+    /// server cannot use the Date header (one it cannot read, or two), it cuts
+    /// at the arrival, while the mail server may still read a date. The other
+    /// emails have their header read, above all those of the days in between.
+    fn certain_keys(&self) -> Option<String> {
+        if !self.date_header || !self.has_time_bounds() {
+            return None;
+        }
+        let day = |unix: i64| {
+            jiff::Timestamp::from_second(unix)
+                .ok()
+                .map(|instant| instant.to_zoned_datetime(jiff::tz::TimeZone::UTC).date())
+        };
+        let imap = |date: jiff::civil::Date| {
+            iso_to_imap_date(&format!(
+                "{:04}-{:02}-{:02}",
+                date.year(),
+                date.month(),
+                date.day()
+            ))
+            .ok()
+        };
+        let (mut first, mut last) = (FIRST_CERTAIN_DAY, LAST_CERTAIN_DAY);
+        let mut arrival = Vec::new();
+        if let Some(since) = self.internal_since_unix {
+            let after = day(since)?
+                .tomorrow()
+                .and_then(jiff::civil::Date::tomorrow)
+                .ok()?;
+            first = first.max(after);
+            arrival.push(format!("SINCE {}", imap(after)?));
+        }
+        if let Some(before) = self.internal_before_unix {
+            let earlier = day(before)?.yesterday().ok()?;
+            last = last.min(earlier);
+            arrival.push(format!("BEFORE {}", imap(earlier)?));
+        }
+        Some(format!(
+            "SENTSINCE {} SENTBEFORE {} {}",
+            imap(first)?,
+            imap(last)?,
+            arrival.join(" ")
+        ))
     }
 
     /// The time bounds alone. A message whose INTERNALDATE the server did
@@ -548,8 +661,11 @@ fn summarize_fetches(
         // INTERNALDATE (parallel flag update) rides through that cut on
         // the KEEP policy — this second check catches it once the full
         // fetch reports the real timestamp. It is also the only cut for
-        // callers that skip the prefetch.
-        if !post_filter.time_matches(fetch.internal_date().map(|d| d.timestamp())) {
+        // callers that skip the prefetch. A cut on the Date header waits
+        // for the parse below.
+        if !post_filter.date_header
+            && !post_filter.time_matches(fetch.internal_date().map(|d| d.timestamp()))
+        {
             continue;
         }
         let flags = parse_flags(fetch);
@@ -577,6 +693,13 @@ fn summarize_fetches(
             (email::parse_email_no_html(uid, folder, body, flags), false)
         };
         let full = dated(parsed, fetch);
+        // In a sent folder the bounds cut at the row's own `date`: the Date
+        // header, or the arrival where there is none.
+        if post_filter.date_header
+            && !post_filter.time_matches(full.date.as_deref().and_then(email::utc_iso_unix))
+        {
+            continue;
+        }
         // Full-text criteria run here, on the complete message, while it
         // still exists — `summarize` drops the body for the snippet right
         // after.
@@ -590,8 +713,9 @@ fn summarize_fetches(
         // Echo the arrival time exactly when a sub-day bound cut on it:
         // `date` is the sender's header and may legitimately sit outside
         // the requested window — without this field that looks like a
-        // filter bug and is unverifiable from the result.
-        if post_filter.has_time_bounds() {
+        // filter bug and is unverifiable from the result. A cut on the
+        // Date header needs no echo: `date` is what it cut at.
+        if post_filter.has_time_bounds() && !post_filter.date_header {
             summary.internal_date = fetch
                 .internal_date()
                 .and_then(|d| email::unix_to_utc_iso(d.timestamp()));
@@ -1341,7 +1465,10 @@ impl ImapClient {
         Ok(result)
     }
 
-    /// Get folder names with caching (IMAP LIST is called once per session).
+    /// Get folder names, from the session's cache once a LIST has filled it.
+    /// Callers that need what the server has now (`list_folders`,
+    /// [`Self::current_folder_names`], a name missing from the cache) clear
+    /// it first.
     pub async fn get_folder_names(&mut self) -> Result<Vec<String>> {
         retry_read!(self.get_folder_names_once())
     }
@@ -1641,6 +1768,36 @@ impl ImapClient {
         Ok(Some((email, body.to_vec())))
     }
 
+    /// The headers of message `uid` of `folder`, parsed, without its text
+    /// and attachments; `None` when the folder has no such message. What a
+    /// draft revision reads of the draft it replaces: the whole of a
+    /// forwarded draft could be megabytes of attachments read for nothing.
+    pub async fn get_headers(&mut self, folder: &str, uid: u32) -> Result<Option<EmailFull>> {
+        retry_read!(self.get_headers_once(folder, uid))
+    }
+
+    async fn get_headers_once(&mut self, folder: &str, uid: u32) -> Result<Option<EmailFull>> {
+        self.ensure_selected(folder).await?;
+        let session = self.session()?;
+        let stream = session
+            .uid_fetch(uid.to_string(), HEADER_FETCH_ITEMS)
+            .await?;
+        let fetches: Vec<Fetch> = stream.try_collect().await?;
+        let Some(fetch) = requested_fetch(fetches, uid) else {
+            return Ok(None);
+        };
+        let header = fetch
+            .header()
+            .filter(|header| header.len() <= MAX_EMAIL_BYTES)
+            .context("Email has no header (or exceeds size cap)")?;
+        Ok(Some(email::parse_email_no_html(
+            uid,
+            folder,
+            header,
+            parse_flags(&fetch),
+        )))
+    }
+
     /// The FETCH response for message `uid` of `folder` with its body, flags
     /// and arrival time; `None` when the folder has no such message.
     async fn fetch_message_once(&mut self, folder: &str, uid: u32) -> Result<Option<Fetch>> {
@@ -1663,11 +1820,12 @@ impl ImapClient {
     ///
     /// `post_filter` carries what the server could not take. Its sub-day
     /// time bounds are resolved on a lightweight `(UID INTERNALDATE)` round
-    /// BEFORE counting and paging, so `matched` and `offset` operate on
-    /// rows a caller can actually get. Its full-text criteria (Outlook
-    /// 365's broken `CHARSET UTF-8` SEARCH) need the fetched body and are
-    /// applied per fetched message, so for those `matched` stays an upper
-    /// bound, exactly as documented.
+    /// (in a sent folder with the Date header where one SEARCH more does
+    /// not settle it) BEFORE counting and paging, so `matched` and `offset`
+    /// operate on rows a caller can actually get.
+    /// Its full-text criteria (Outlook 365's broken `CHARSET UTF-8` SEARCH)
+    /// need the fetched body and are applied per fetched message, so for
+    /// those `matched` stays an upper bound, exactly as documented.
     pub async fn search_emails(
         &mut self,
         folder: &str,
@@ -1703,30 +1861,59 @@ impl ImapClient {
         // the caller into the next empty page. Cutting here also means
         // `matched` and `offset` operate on rows a caller can actually get.
         if post_filter.has_time_bounds() && !uids.is_empty() {
-            // Unlike every other uid_set_string call site this one covers
-            // the FULL match list, and a fragmented list (unread + time
-            // bound over a big mailbox) can compress badly — IMAP servers
-            // cap the command line (Dovecot defaults to 64 KiB). Past a
-            // conservative threshold, fall back to the covering range: the
-            // command shrinks to a constant, the response gains non-match
-            // rows (~tens of bytes each), and the `retain` below
-            // intersects against the match list either way.
-            let mut uid_set = uid_set_string(&uids);
-            if uid_set.len() > 4096
-                && let (Some(&newest), Some(&oldest)) = (uids.first(), uids.last())
-            {
-                uid_set = format!("{oldest}:{newest}");
-            }
-            let stream = session.uid_fetch(&uid_set, "(UID INTERNALDATE)").await?;
-            let fetches: Vec<Fetch> = stream.try_collect().await?;
-            // A missing INTERNALDATE keeps the row — same policy as
-            // `time_matches`. Rows absent from the response entirely
-            // (expunged since the SEARCH) drop out with the retain.
-            let keep: HashSet<u32> = fetches
+            // In a sent folder the bounds cut at the Date header, and
+            // Exchange takes its time to hand one out: read for every match,
+            // `before` a recent time in a sent folder of 10 841 emails took
+            // 71 s, where the arrival times alone took 1 s. The emails the
+            // bounds keep in any case come from one SEARCH more, and only
+            // the others have their header read.
+            let certain: HashSet<u32> = match post_filter.certain_keys() {
+                Some(keys) if uids.len() >= CERTAIN_SEARCH_FROM => {
+                    session.uid_search(format!("{criteria} {keys}")).await?
+                }
+                _ => HashSet::new(),
+            };
+            let unsure: Vec<u32> = uids
                 .iter()
-                .filter(|f| post_filter.time_matches(f.internal_date().map(|d| d.timestamp())))
-                .filter_map(|f| f.uid)
+                .copied()
+                .filter(|uid| !certain.contains(uid))
                 .collect();
+            let mut keep = certain;
+            if !unsure.is_empty() {
+                // Unlike every other uid_set_string call site this one can
+                // cover the FULL match list, and a fragmented list (unread +
+                // time bound over a big mailbox) can compress badly — IMAP
+                // servers cap the command line (Dovecot defaults to 64 KiB).
+                // Past a conservative threshold, fall back to the covering
+                // range: the command shrinks to a constant, the response
+                // gains non-match rows (~tens of bytes each), and the
+                // `retain` below intersects against the match list either
+                // way.
+                let mut uid_set = uid_set_string(&unsure);
+                if uid_set.len() > 4096
+                    && let (Some(&newest), Some(&oldest)) = (unsure.first(), unsure.last())
+                {
+                    uid_set = format!("{oldest}:{newest}");
+                }
+                // In a sent folder the Date header too: few bytes, but on
+                // Exchange slow ones (see above).
+                let items = if post_filter.date_header {
+                    "(UID INTERNALDATE BODY.PEEK[HEADER.FIELDS (DATE)])"
+                } else {
+                    "(UID INTERNALDATE)"
+                };
+                let stream = session.uid_fetch(&uid_set, items).await?;
+                let fetches: Vec<Fetch> = stream.try_collect().await?;
+                // A missing INTERNALDATE keeps the row — same policy as
+                // `time_matches`. Rows absent from the response entirely
+                // (expunged since the SEARCH) drop out with the retain.
+                keep.extend(
+                    fetches
+                        .iter()
+                        .filter(|f| post_filter.time_matches(post_filter.instant_of(f)))
+                        .filter_map(|f| f.uid),
+                );
+            }
             uids.retain(|uid| keep.contains(uid));
         }
 
@@ -2031,13 +2218,17 @@ impl ImapClient {
                 "Source and target folder are the same (\"{folder}\") — there is nothing to move"
             );
         }
-        self.ensure_live().await?;
-        self.ensure_selected(folder).await?;
         // Checked before anything moves; the server's own refusal of the
         // move would only say "doesn't exist", without the names to pick from.
+        // And before the session is made sure of: a LIST that breaks the
+        // session marks it dead, which the next step then replaces. Checked
+        // after it, the move went on without a session and failed with "Not
+        // connected to IMAP server", which reads as not retryable.
         if let Some(names) = self.folder_list_without(target).await {
             return Err(unknown_folder_error(target, &names, self.may_delete()));
         }
+        self.ensure_live().await?;
+        self.ensure_selected(folder).await?;
         // Confirmation source for the response — see `existing_uids` for why
         // this is a SEARCH up front rather than the STORE acknowledgements.
         let existing = self.existing_uids(uids).await?;
@@ -2122,15 +2313,16 @@ impl ImapClient {
     /// right now, verified with a `UID SEARCH`.
     ///
     /// This is the confirmation source for destructive operations, replacing
-    /// the STORE acknowledgements: RFC 3501 only SHOULDs the untagged FETCH
-    /// response, and RFC 7162 explicitly allows omitting it when the STORE
-    /// changed nothing — e.g. `+FLAGS \Deleted` on a message another client
-    /// already flagged. An under-report on a move or delete invites the
-    /// caller to retry, and a retried move duplicates the message — the
-    /// exact outcome the surrounding error contexts warn against.
+    /// the STORE acknowledgements: RFC 3501 has the server send the untagged
+    /// FETCH response "normally", not always, and RFC 7162 explicitly allows
+    /// omitting it when the STORE changed nothing — e.g. `+FLAGS \Deleted` on
+    /// a message another client already flagged. An under-report on a move or
+    /// delete invites the caller to retry, and a retried move duplicates the
+    /// message — the exact outcome the surrounding error contexts warn against.
     /// Existence-before-action cannot under-report a processed message.
-    /// (`mark_flags` keeps its STORE-based reply: "actually updated" is its
-    /// documented meaning, and retrying a flag write is harmless.)
+    /// (`mark_flags` keeps its STORE-based reply: what the server
+    /// acknowledged is its documented meaning, and retrying a flag write is
+    /// harmless.)
     ///
     /// The result is intersected with the input — paranoia against a server
     /// echoing UIDs that were never asked about — and normalized.
@@ -2837,6 +3029,24 @@ fn safe_display_name(name: &str) -> Option<String> {
         .filter(|decoded| crate::email::sanitize_external_str(decoded) == *decoded)
 }
 
+/// The SEARCH key for the email whose Message-ID is `id`, given with or
+/// without its angle brackets; `None` when nothing of it is left, since
+/// `HEADER Message-ID ""` would match every message that has one.
+///
+/// The id goes as an astring like every other search term: quoted where it
+/// is ASCII, a literal where it is not, which a quoted string cannot carry
+/// (`build_search_criteria` then puts `CHARSET UTF-8` in front). A draft
+/// whose domain has an umlaut has such an id.
+pub fn message_id_criterion(id: &str) -> Option<String> {
+    let bare: String = id
+        .trim()
+        .trim_matches(|c| c == '<' || c == '>')
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect();
+    (!bare.trim().is_empty()).then(|| format!("HEADER Message-ID {}", imap_astring(&bare)))
+}
+
 /// Classify a folder name against the well-known role lists. Returns a
 /// stable role tag the LLM can match against ("drafts" | "sent" | "trash").
 /// Pure name matching — usable where no IMAP round trip may happen, such as
@@ -3027,15 +3237,17 @@ fn uid_set_string(uids: &[u32]) -> String {
 /// The UIDs a `UID STORE` response actually acknowledged, intersected with
 /// the caller's input set and normalized (sorted, deduped).
 ///
-/// The server emits one FETCH response per UID whose flags it updated; UIDs
-/// passed in but absent from the folder (stale after UIDVALIDITY rotation /
-/// external expunge / typo) produce no response, and echoing them as
-/// "succeeded" would silently mislead the LLM. The intersection also stops
-/// a hostile or buggy server from inflating the result with UIDs we never
-/// asked about.
+/// The server answers with one FETCH response per message it reports:
+/// normally every message of the set (RFC 3501), an already flagged one
+/// included, though RFC 7162 lets it leave out those the STORE did not
+/// change. UIDs passed in but absent from the folder (stale after
+/// UIDVALIDITY rotation / external expunge / typo) produce no response, and
+/// echoing them as "succeeded" would silently mislead the LLM. The
+/// intersection also stops a hostile or buggy server from inflating the
+/// result with UIDs we never asked about.
 ///
-/// Used by `mark_flags` only: "actually updated" is that tool's documented
-/// meaning, and a retried flag write is harmless. The destructive
+/// Used by `mark_flags` only: what the server acknowledged is that tool's
+/// documented meaning, and a retried flag write is harmless. The destructive
 /// operations confirm via [`ImapClient::existing_uids`] instead — see there
 /// for why STORE acknowledgements can under-report a processed message.
 fn acknowledged_uids(fetches: &[Fetch], input: &[u32]) -> Vec<u32> {
@@ -3178,6 +3390,14 @@ mod tests {
     /// An IMAP server on loopback over TLS that greets, takes any LOGIN and
     /// LOGOUT, and answers everything else as `answer` says.
     async fn fake_server(answer: FakeAnswer) -> std::net::SocketAddr {
+        fake_server_logged(answer).await.0
+    }
+
+    /// The command lines a fake server read, in their order.
+    type CommandLog = Arc<std::sync::Mutex<Vec<String>>>;
+
+    /// [`fake_server`] together with the lines of every command it read.
+    async fn fake_server_logged(answer: FakeAnswer) -> (std::net::SocketAddr, CommandLog) {
         use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
 
         let acceptor = fake_acceptor();
@@ -3187,10 +3407,16 @@ mod tests {
             String,
             usize,
         >::new()));
+        let log = CommandLog::default();
+        let commands = Arc::clone(&log);
         tokio::spawn(async move {
             while let Ok((tcp, _)) = listener.accept().await {
-                let (acceptor, answer, seen) =
-                    (acceptor.clone(), Arc::clone(&answer), Arc::clone(&seen));
+                let (acceptor, answer, seen, commands) = (
+                    acceptor.clone(),
+                    Arc::clone(&answer),
+                    Arc::clone(&seen),
+                    Arc::clone(&commands),
+                );
                 tokio::spawn(async move {
                     let Ok(tls) = acceptor.accept(tcp).await else {
                         return;
@@ -3202,6 +3428,7 @@ mod tests {
                     }
                     let mut silent = false;
                     while let Ok(Some(line)) = lines.next_line().await {
+                        commands.lock().unwrap().push(line.clone());
                         if silent {
                             continue;
                         }
@@ -3236,7 +3463,7 @@ mod tests {
                 });
             }
         });
-        addr
+        (addr, log)
     }
 
     /// How often `word` came before, counting this one in.
@@ -3924,6 +4151,277 @@ mod tests {
         );
     }
 
+    /// The LIST that checks the target folder of a move can break the
+    /// session (here it stalls). The move then goes on over a fresh session;
+    /// it used to go on without one and fail with "Not connected to IMAP
+    /// server", marked as not retryable.
+    #[tokio::test]
+    async fn a_move_goes_on_after_the_folder_check_broke_the_session() {
+        let addr = fake_server(Arc::new(|tag, word, before| match word {
+            "LIST" if before == 0 => None,
+            "LIST" => Some(format!(
+                "* LIST () \"/\" \"INBOX\"\r\n* LIST () \"/\" \"Archiv\"\r\n{tag} OK LIST completed\r\n"
+            )),
+            "SELECT" => Some(format!(
+                "* 1 EXISTS\r\n* OK [UIDVALIDITY 1] ok\r\n{tag} OK [READ-WRITE] SELECT completed\r\n"
+            )),
+            "CAPABILITY" => Some(format!(
+                "* CAPABILITY IMAP4rev1 UIDPLUS MOVE\r\n{tag} OK CAPABILITY completed\r\n"
+            )),
+            "UID SEARCH" => Some(format!("* SEARCH 7\r\n{tag} OK SEARCH completed\r\n")),
+            _ => Some(format!("{tag} OK done\r\n")),
+        }))
+        .await;
+        let mut client = fake_client(addr).await;
+        let moved = tokio::time::timeout(
+            Duration::from_secs(10),
+            client.move_emails("INBOX", &[7], "Archiv"),
+        )
+        .await
+        .expect("no hang")
+        .expect("the move goes on over a fresh session");
+        assert_eq!(moved, vec![7]);
+        assert!(client.connection_state().connected);
+    }
+
+    /// The keys of a sent folder's certain emails hold in every zone the
+    /// writer's Date header and the server's arrival may count its day in,
+    /// from -12:00 to +14:00: the first instant of the SENTSINCE and SINCE
+    /// day lies at or after `since`, the last one before the SENTBEFORE and
+    /// BEFORE day before `before`. Outside a sent folder there are none.
+    #[test]
+    fn the_certain_days_of_a_sent_folder_hold_in_any_zone() {
+        const MONTHS: [&str; 12] = [
+            "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+        ];
+        // The day `key` names in `keys`, as 3-Dec-2026 in "SENTSINCE 3-Dec-2026".
+        let day = |keys: &str, key: &str| {
+            let value = keys.split(' ').skip_while(|word| *word != key).nth(1);
+            let mut parts = value.unwrap().split('-');
+            let (day, month, year) = (parts.next(), parts.next(), parts.next());
+            let month = MONTHS.iter().position(|m| Some(*m) == month).unwrap() + 1;
+            jiff::civil::date(
+                year.unwrap().parse().unwrap(),
+                i8::try_from(month).unwrap(),
+                day.unwrap().parse().unwrap(),
+            )
+        };
+        for bound in [
+            "2026-12-08T00:30:00+01:00",
+            "2026-12-07T16:54:00Z",
+            "2026-12-07T23:59:59Z",
+            "2026-12-07T00:00:00Z",
+            "2026-02-28T12:00:00-11:00",
+        ] {
+            let instant: jiff::Timestamp = bound.parse().unwrap();
+            let since = PostFetchFilter {
+                internal_since_unix: Some(instant.as_second()),
+                ..PostFetchFilter::default()
+            };
+            let before = PostFetchFilter {
+                internal_before_unix: Some(instant.as_second()),
+                ..PostFetchFilter::default()
+            };
+            assert_eq!(since.certain_keys(), None, "{bound}: only in a sent folder");
+            let since_key = since.by_date_header().certain_keys().unwrap();
+            let before_key = before.by_date_header().certain_keys().unwrap();
+            assert_eq!(
+                day(&since_key, "SENTBEFORE"),
+                jiff::civil::date(2038, 1, 1),
+                "{since_key}"
+            );
+            assert_eq!(
+                day(&since_key, "SINCE"),
+                day(&since_key, "SENTSINCE"),
+                "{since_key}"
+            );
+            assert!(!since_key.contains(" BEFORE "), "{since_key}");
+            assert!(
+                before_key.starts_with("SENTSINCE 2-Jan-1970 SENTBEFORE "),
+                "{before_key}"
+            );
+            assert_eq!(
+                day(&before_key, "BEFORE"),
+                day(&before_key, "SENTBEFORE"),
+                "{before_key}"
+            );
+            assert!(!before_key.contains(" SINCE "), "{before_key}");
+            for hours in -12..=14 {
+                let zone = jiff::tz::TimeZone::fixed(jiff::tz::Offset::constant(hours));
+                let start = |date: jiff::civil::Date| {
+                    date.at(0, 0, 0, 0)
+                        .to_zoned_datetime(zone.clone())
+                        .unwrap()
+                        .timestamp()
+                };
+                assert!(
+                    start(day(&since_key, "SENTSINCE")) >= instant,
+                    "{bound}, {since_key} at {hours:+}"
+                );
+                assert!(
+                    start(day(&before_key, "SENTBEFORE")) - jiff::SignedDuration::from_secs(1)
+                        < instant,
+                    "{bound}, {before_key} at {hours:+}"
+                );
+            }
+        }
+    }
+
+    /// The keys of the certain emails stay between 2 January 1970 and
+    /// 1 January 2038, which leave out Dovecot's date of an email without a
+    /// readable Date header and of one dated from 14 December 1901 to 1969
+    /// (see `FIRST_CERTAIN_DAY`), whatever the bounds. Without a bound there
+    /// are none.
+    #[test]
+    fn the_certain_keys_stay_between_1970_and_2038() {
+        let keys = |since: Option<&str>, before: Option<&str>| {
+            let at = |text: &str| text.parse::<jiff::Timestamp>().unwrap().as_second();
+            PostFetchFilter {
+                internal_since_unix: since.map(at),
+                internal_before_unix: before.map(at),
+                ..PostFetchFilter::default()
+            }
+            .by_date_header()
+            .certain_keys()
+        };
+        assert_eq!(keys(None, None), None, "without a bound");
+        assert_eq!(
+            keys(Some("2026-12-01T10:00:00Z"), Some("2026-12-07T16:54:00Z")).as_deref(),
+            Some("SENTSINCE 3-Dec-2026 SENTBEFORE 6-Dec-2026 SINCE 3-Dec-2026 BEFORE 6-Dec-2026")
+        );
+        // Bounds beyond those years still leave out what Dovecot dates there.
+        for (since, before, key) in [
+            (
+                Some("1969-06-01T10:00:00Z"),
+                None,
+                "SENTSINCE 2-Jan-1970 SENTBEFORE 1-Jan-2038 SINCE 3-Jun-1969",
+            ),
+            (
+                Some("1969-12-31T10:00:00Z"),
+                None,
+                "SENTSINCE 2-Jan-1970 SENTBEFORE 1-Jan-2038 SINCE 2-Jan-1970",
+            ),
+            (
+                Some("1970-01-01T10:00:00Z"),
+                None,
+                "SENTSINCE 3-Jan-1970 SENTBEFORE 1-Jan-2038 SINCE 3-Jan-1970",
+            ),
+            (
+                None,
+                Some("2040-05-01T10:00:00Z"),
+                "SENTSINCE 2-Jan-1970 SENTBEFORE 1-Jan-2038 BEFORE 30-Apr-2040",
+            ),
+        ] {
+            assert_eq!(
+                keys(since, before).as_deref(),
+                Some(key),
+                "{since:?} {before:?}"
+            );
+        }
+    }
+
+    /// `before` a recent time in a sent folder of 10 841 emails read the
+    /// Date header of every match and took 71 s on Exchange. The emails
+    /// dated and arrived well before the bound come from one SEARCH more,
+    /// and only the others are fetched for their header: here 10 of 200.
+    /// Below `CERTAIN_SEARCH_FROM` matches the headers are read without it.
+    #[tokio::test]
+    async fn a_sent_folder_reads_the_header_only_of_the_emails_near_a_bound() {
+        let bound: jiff::Timestamp = "2026-12-07T16:54:00Z".parse().unwrap();
+        let search = |uids: std::ops::RangeInclusive<u32>, tag: &str| {
+            let list: Vec<String> = uids.map(|uid| uid.to_string()).collect();
+            format!(
+                "* SEARCH {}\r\n{tag} OK SEARCH completed\r\n",
+                list.join(" ")
+            )
+        };
+        // 191..=200 lie around the bound: the odd ones half an hour before.
+        let headers = move |tag: &str| {
+            use std::fmt::Write as _;
+            let mut out = String::new();
+            for uid in 191..=200u32 {
+                let minutes = if uid % 2 == 1 { -30 } else { 30 };
+                let date = (bound + jiff::SignedDuration::from_mins(minutes))
+                    .to_zoned_datetime(jiff::tz::TimeZone::UTC)
+                    .strftime("%a, %d %b %Y %H:%M:%S +0000")
+                    .to_string();
+                let header = format!("Date: {date}\r\n\r\n");
+                let _ = write!(
+                    out,
+                    "* {uid} FETCH (UID {uid} INTERNALDATE \"01-Dec-2026 10:00:00 +0000\" \
+                     BODY[HEADER.FIELDS (DATE)] {{{}}}\r\n{header})\r\n",
+                    header.len()
+                );
+            }
+            format!("{out}{tag} OK FETCH completed\r\n")
+        };
+        let selected = |tag: &str| {
+            format!(
+                "* 200 EXISTS\r\n* OK [UIDVALIDITY 1] ok\r\n{tag} OK [READ-WRITE] SELECT completed\r\n"
+            )
+        };
+        let filter = PostFetchFilter {
+            internal_before_unix: Some(bound.as_second()),
+            ..PostFetchFilter::default()
+        }
+        .by_date_header();
+
+        let (addr, log) = fake_server_logged(Arc::new(move |tag, word, before| match word {
+            "SELECT" => Some(selected(tag)),
+            "UID SEARCH" if before == 0 => Some(search(1..=200, tag)),
+            "UID SEARCH" => Some(search(1..=190, tag)),
+            "UID FETCH" => Some(headers(tag)),
+            _ => Some(format!("{tag} OK done\r\n")),
+        }))
+        .await;
+        let mut client = fake_client(addr).await;
+        let (_, matched) = client
+            .search_emails("Sent", "SENTBEFORE 10-Dec-2026", 5, 0, &filter)
+            .await
+            .expect("the search");
+        assert_eq!(
+            matched, 195,
+            "the 190 certain ones and the five near ones sent before the bound"
+        );
+        let log = log.lock().unwrap().clone();
+        let searches: Vec<&String> = log.iter().filter(|l| l.contains("UID SEARCH")).collect();
+        assert_eq!(searches.len(), 2, "{log:?}");
+        assert!(
+            searches[1].ends_with("SENTSINCE 2-Jan-1970 SENTBEFORE 6-Dec-2026 BEFORE 6-Dec-2026"),
+            "{}",
+            searches[1]
+        );
+        let reads: Vec<&String> = log.iter().filter(|l| l.contains("HEADER.FIELDS")).collect();
+        assert_eq!(reads.len(), 1, "{log:?}");
+        assert!(reads[0].contains(" 191:200 "), "{}", reads[0]);
+
+        // Ten matches: their headers are read without a second SEARCH.
+        let (addr, log) = fake_server_logged(Arc::new(move |tag, word, _| match word {
+            "SELECT" => Some(selected(tag)),
+            "UID SEARCH" => Some(search(191..=200, tag)),
+            "UID FETCH" => Some(headers(tag)),
+            _ => Some(format!("{tag} OK done\r\n")),
+        }))
+        .await;
+        let mut client = fake_client(addr).await;
+        let (_, matched) = client
+            .search_emails("Sent", "SENTBEFORE 10-Dec-2026", 5, 0, &filter)
+            .await
+            .expect("the search");
+        assert_eq!(matched, 5);
+        let log = log.lock().unwrap().clone();
+        assert_eq!(
+            log.iter().filter(|l| l.contains("UID SEARCH")).count(),
+            1,
+            "{log:?}"
+        );
+        assert!(
+            log.iter()
+                .any(|l| l.contains("HEADER.FIELDS") && l.contains(" 191:200 ")),
+            "{log:?}"
+        );
+    }
+
     /// A write step wraps the cause in what it means for the caller. A dead
     /// or stalled connection underneath must still drop the session.
     #[test]
@@ -4221,6 +4719,7 @@ mod tests {
             }),
             to: vec![],
             cc: vec![],
+            bcc: vec![],
             reply_to: vec![],
             subject: subject.to_string(),
             date: None,

@@ -125,10 +125,10 @@ pub fn build_or_criteria(criteria: &[String]) -> Option<String> {
     }
 }
 
-/// Sanitize a string for safe inclusion in a log line. Replaces ASCII control
-/// chars (CR, LF, ESC, NUL) and Unicode line separators with `\xNN` escapes so
-/// an adversarial IMAP server can't inject fake log records via `%err_str`
-/// formatting into stderr.
+/// Sanitize a string for safe inclusion in a log line. Replaces control
+/// chars (CR, LF, ESC, NUL and the rest), the Unicode line separators and the
+/// BOM with `\xNN` escapes so an adversarial IMAP server can't inject fake
+/// log records via `%err_str` formatting into stderr.
 pub fn sanitize_log_str(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
@@ -146,8 +146,8 @@ pub fn sanitize_log_str(s: &str) -> String {
 /// `is_connection_error`: every dead-session error is retryable (the next
 /// call reconnects), and so are server-side transient states that leave the
 /// session alive — Dovecot's `[UNAVAILABLE]`/"Server Unavailable", mailbox
-/// `[INUSE]`, "try again". Feeds the `retryable` field every tool error
-/// carries: without it a caller cannot tell "folder doesn't exist" (never
+/// `[INUSE]`, "try again". Feeds the `retryable` field of every error the
+/// tools return: without it a caller cannot tell "folder doesn't exist" (never
 /// retry) from "temporarily unavailable" (retry) — field reports showed an
 /// unattended run skipping a folder for a day over exactly that.
 ///

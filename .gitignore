@@ -10,3 +10,4 @@ config.test.toml
 # `--config ./config.toml`. Anchored so config.sample.toml stays tracked.
 /config.toml
 tokens.toml
+__pycache__/

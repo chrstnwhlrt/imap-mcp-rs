@@ -23,9 +23,10 @@ USAGE:
 OPTIONS:
     --config <path>    config file to use; without it $IMAP_MCP_CONFIG is
                        used when set, otherwise the standard locations are
-                       searched ($XDG_CONFIG_HOME/imap-mcp-rs/config.toml,
-                       i.e. ~/.config/… by default, then
-                       /etc/imap-mcp-rs/config.toml)
+                       searched (imap-mcp-rs/config.toml in the user's
+                       config directory: $XDG_CONFIG_HOME, by default
+                       ~/.config, on macOS ~/Library/Application Support;
+                       then /etc/imap-mcp-rs/config.toml)
     -h, --help         print this help
     -V, --version      print version
 
