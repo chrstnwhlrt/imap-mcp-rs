@@ -24,10 +24,9 @@ of 3.3.2 apart from the version. `tools/list` differs by the description of
   and reply-all adds its `Cc`. An email the user sent only to themselves
   still goes to the user.
 - **The description of `draft_reply` says so.** It said that the reply goes
-  to the sender, which a model reads as "to the user" for the user's own
-  email, and a follow-up then became a new email without the thread and
-  the quote. It now reads "the reply goes to its sender (to its recipients
-  if the user sent it)". Gemma 4 E4B measured through Otomo, three runs
+  to the sender, for the user's own email the user. It now reads "the
+  reply goes to its sender (to its recipients if the user sent it)". Gemma
+  4 E4B measured through Otomo, three runs
   each, got 92 of 99 requests of the catalogue right with either text, 14
   of 18 drafts among them. Two requests written for this, follow-ups to
   emails the user sent, came to 0 of 8 either way: in no run did Gemma
