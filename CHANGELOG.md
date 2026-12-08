@@ -14,6 +14,12 @@ the MCP tool surface and the config format are the public API.
   tells a model to narrow the search then, for an email that was not there.
   `matched` now leaves out the copies the search read. Copies among the
   matches it did not read stay in the count, which remains an upper bound.
+- **A revision of a reply lost a subject the user had changed.** `draft_reply`
+  took the subject from the email it answers, also with `replaces_uid`, and
+  has no parameter for it, so the subject the user had given the draft in
+  the mail program was gone after the next revision. A revision now keeps
+  the subject of the draft it replaces where that draft answers the same
+  email, whatever `reply_all` says.
 
 ## 3.3.2
 

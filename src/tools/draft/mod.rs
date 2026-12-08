@@ -761,11 +761,13 @@ pub async fn draft_reply(server: &ImapMcpServer, req: DraftReplyRequest) -> Tool
         }
     };
 
-    let subject_raw = if has_reply_prefix(&original.subject) {
-        original.subject.clone()
-    } else {
-        format!("{}{}", acct.locale.reply_prefix(), original.subject)
-    };
+    let subject_raw = kept_reply_subject(old.as_ref(), &original).unwrap_or_else(|| {
+        if has_reply_prefix(&original.subject) {
+            original.subject.clone()
+        } else {
+            format!("{}{}", acct.locale.reply_prefix(), original.subject)
+        }
+    });
     let subject = sanitize_header_value(&subject_raw);
 
     // Attachments are read BEFORE the bodies: inline images have to be known
@@ -1248,6 +1250,17 @@ fn kept_reply_recipients(
             .cloned(),
     );
     Some((to, cc))
+}
+
+/// The subject of a reply's revision: that of the draft it replaces, where
+/// that draft answers the same email and has one. A reply takes its subject
+/// from the email it answers, and `draft_reply` has no parameter for it, so
+/// a subject the user changed in the mail program was gone after the next
+/// revision. `None` where the reply builds it from the email it answers.
+fn kept_reply_subject(old: Option<&Revision>, original: &EmailFull) -> Option<String> {
+    let old = old?;
+    let same_email = old.in_reply_to.is_some() && old.in_reply_to == original.message_id;
+    (same_email && !old.subject.trim().is_empty()).then(|| old.subject.clone())
 }
 
 /// A draft recipient: optional display name + address, both already
@@ -2574,9 +2587,32 @@ mod tests {
             assert!(kept_reply_recipients(Some(&other), &original, None, &[]).is_none());
         }
         // An original without a Message-ID: nothing says the draft answers it.
-        let mut anonymous = original;
+        let mut anonymous = original.clone();
         anonymous.message_id = None;
         assert!(kept_reply_recipients(Some(&everyone), &anonymous, None, &[]).is_none());
+
+        // The subject the user gave the draft stays, whatever reply_all
+        // says, as long as the draft answers the same email.
+        let edited = Revision {
+            subject: "AW: Angebot (dringend)".into(),
+            ..draft(Some("<o1@example.com>"), &["bob@example.com"])
+        };
+        assert_eq!(
+            kept_reply_subject(Some(&edited), &original).as_deref(),
+            Some("AW: Angebot (dringend)")
+        );
+        for other in [
+            draft(Some("<x@example.com>"), &["bob@example.com"]),
+            draft(None, &["bob@example.com"]),
+            Revision {
+                subject: "  ".into(),
+                ..draft(Some("<o1@example.com>"), &["bob@example.com"])
+            },
+        ] {
+            assert!(kept_reply_subject(Some(&other), &original).is_none());
+        }
+        assert!(kept_reply_subject(None, &original).is_none());
+        assert!(kept_reply_subject(Some(&edited), &anonymous).is_none());
     }
 
     /// A `replaces_uid` that turns out to be the UID the new draft was saved

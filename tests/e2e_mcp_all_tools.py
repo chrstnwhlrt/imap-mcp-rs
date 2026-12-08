@@ -28,6 +28,7 @@ import atexit
 import imaplib
 import json
 import os
+import re
 import shutil
 import ssl
 import subprocess
@@ -625,8 +626,31 @@ ok(
     and r_more.get("cc") == ["carol@example.com", "dave@example.com"],
     str({k: r_more.get(k) for k in ("to", "cc", "error")}),
 )
+# Outlook saves a draft the user edited under a new uid, here with the
+# subject changed. A revision keeps that subject: built from the email it
+# answers, the user's subject was gone.
+_other = imaplib.IMAP4_SSL("127.0.0.1", 3993, ssl_context=_ctx)
+_other.login("test", "password")
+_other.select(drafts_folder)
+_typ, _data = _other.uid("FETCH", str(r_more.get("uid", 0)), "(BODY.PEEK[])")
+_raw = next((part[1] for part in _data if isinstance(part, tuple)), b"")
+_edited = re.sub(rb"(?m)^Subject: [^\r\n]*", b"Subject: Re: E2E reply all (urgent)", _raw, count=1)
+_other.append(drafts_folder, "(\\Draft \\Seen)", None, _edited)
+_other.uid("STORE", str(r_more.get("uid", 0)), "+FLAGS", "(\\Deleted)")
+_other.uid("EXPUNGE", str(r_more.get("uid", 0)))
+_typ, _hits = _other.uid("SEARCH", None, "HEADER", "Message-ID", r_more.get("message_id", "").strip("<>"))
+_edited_uid = int((_hits[0] or b"0").split()[-1])
+_other.logout()
+r_subj = call("draft_reply", {**reply_args, "body": "An alle, dringend", "replaces_uid": _edited_uid})
+ok(
+    "draft_reply revision: the subject the user changed in the mail program stays",
+    r_subj.get("subject") == "Re: E2E reply all (urgent)"
+    and r_subj.get("to") == ["alice@example.com", "bob@example.com"]
+    and r_subj.get("replaced_uid") == _edited_uid,
+    str({k: r_subj.get(k) for k in ("subject", "to", "replaced_uid", "error")}),
+)
 r_narrow = call(
-    "draft_reply", {**reply_args, "body": "Nur an Alice", "reply_all": False, "replaces_uid": r_more.get("uid", 0)}
+    "draft_reply", {**reply_args, "body": "Nur an Alice", "reply_all": False, "replaces_uid": r_subj.get("uid", 0)}
 )
 ok(
     "draft_reply revision with reply_all false: built anew, to the sender alone",
