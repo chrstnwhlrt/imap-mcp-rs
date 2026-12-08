@@ -1604,15 +1604,10 @@ impl Search<'_> {
             Err(e) => return Answer::Failed(e),
         };
 
-        // Apply the summary-level client-side filters (Outlook 365 UTF-8
-        // fallback): subject/from/to and has_attachments. The full-text
-        // (`body`) criteria were already applied inside the IMAP client,
-        // against each message's complete body — re-checking them here
-        // would only have the snippet to look at. No-op when the server
-        // handled all criteria itself.
-        if !filter.is_empty() {
-            rows.retain(|e| filter.matches(e));
-        }
+        // The client-side filters are applied already: the full-text ones
+        // inside the IMAP client, against each message's complete body, the
+        // summary-level ones (subject, sender, recipient on Outlook 365, and
+        // attachments) by `scan_folder` as it reads the candidates.
 
         // Dedup by Message-ID when searching across folders. Gmail's label
         // system returns the same physical message from every labelled
@@ -1643,9 +1638,10 @@ impl Search<'_> {
         // Counted twice, an email in INBOX and All Mail made `matched` 2 next
         // to its one row, and `has_more: true` sent a model narrowing its
         // search for an email that was not there. Copies among the matches
-        // beyond the rows read and rows the client-side filters drop stay
-        // in the count, so it remains an upper bound: never lower than what
-        // exists, so `has_more` is never false while more exists.
+        // beyond the rows read, and the candidates a search with client-side
+        // filters did not read, stay in the count, so it remains an upper
+        // bound: never lower than what exists, so `has_more` is never false
+        // while more exists.
         let matched = server_matched
             .saturating_sub(u32::try_from(copies).unwrap_or(u32::MAX))
             .max(u32::try_from(rows.len()).unwrap_or(u32::MAX));
@@ -1831,11 +1827,12 @@ fn search_rank(folder: &str) -> u8 {
     }
 }
 
-/// Search `folders` one after another and collect the rows together with the
-/// server-side match count, summed over the folders. That count stays
-/// separate from what is delivered, so a caller can tell "this is all of it"
-/// from "these are the newest of many" (see `matched` in
-/// `render_search_payload`).
+/// Search `folders` one after another and collect the rows together with
+/// what matched, summed over the folders: the server's count, and with
+/// client-side filters what passed them plus the candidates not read (see
+/// [`scan_folder`]). That count stays separate from what is delivered, so a
+/// caller can tell "this is all of it" from "these are the newest of many"
+/// (see `matched` in `render_search_payload`).
 ///
 /// A folder that refuses the search for good is skipped: a `\Noselect`
 /// parent such as `[Gmail]` refuses every one. Transient trouble (a dead
@@ -1913,8 +1910,13 @@ async fn search_folders(
 }
 
 /// How many candidates a search with client-side filters reads at a time
-/// (see [`scan_folder`]).
+/// once the first batch did not fill the page (see [`scan_folder`]).
 const SCAN_BATCH: u32 = 50;
+
+/// The fewest candidates the first batch of such a search reads, however
+/// small the page: a few more cost one round trip less where some of them
+/// do not match.
+const SCAN_FIRST_BATCH: u32 = 10;
 
 /// How many candidates a search with client-side filters reads in one folder
 /// at most (see [`scan_folder`]): a year of a busy folder is thousands, and
@@ -1949,11 +1951,20 @@ async fn scan_folder(
     // one, so the next batch can begin with one already read.
     let mut seen: HashSet<u32> = HashSet::new();
     let mut read: u32 = 0;
+    // The first batch as large as the page: with a full-text filter the
+    // rows are whole messages, and a page of 5 read 50 of them. Further
+    // batches only where that one did not fill the page.
+    let mut batch = u32::try_from(need)
+        .unwrap_or(u32::MAX)
+        .clamp(SCAN_FIRST_BATCH, SCAN_BATCH);
     let candidates = loop {
+        // Never past the cap, however the first batch was sized.
+        let take = batch.min(SCAN_CAP - read);
         let (mut rows, candidates) = client
-            .search_emails(folder, criteria, SCAN_BATCH, read, post)
+            .search_emails(folder, criteria, take, read, post)
             .await?;
-        read = read.saturating_add(SCAN_BATCH).min(candidates);
+        read = read.saturating_add(take).min(candidates);
+        batch = SCAN_BATCH;
         // Newest first, as the candidates are paged: the server answers a
         // FETCH in its own order, the oldest first, and the page took the
         // oldest matches of the batch.
