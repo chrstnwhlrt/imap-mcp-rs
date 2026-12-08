@@ -116,7 +116,7 @@ All organizing tools support **batch operations** — pass an array of UIDs to o
 
 | Tool | Description |
 |------|-------------|
-| `draft_reply` | Create a reply draft with proper threading (In-Reply-To, References, Outlook-style quoting), addressed to the original's `Reply-To` when it names one and to its sender otherwise. The images the quote shows stay in it, attachments do not come along. Supports `reply_all` (excludes your own address automatically), `cc`, `bcc`, `attachments` (incl. inline images via `{path, inline, cid}` + `![alt](cid:<id>)` in the body) and `replaces_uid` (revise an existing draft). |
+| `draft_reply` | Create a reply draft with proper threading (In-Reply-To, References, Outlook-style quoting), addressed to the original's `Reply-To` when it names one and to its sender otherwise; a reply to an email of your own goes to those it went to, as mail programs answer one. The images the quote shows stay in it, attachments do not come along. Supports `reply_all` (excludes your own address automatically), `cc`, `bcc`, `attachments` (incl. inline images via `{path, inline, cid}` + `![alt](cid:<id>)` in the body) and `replaces_uid` (revise an existing draft). |
 | `draft_forward` | Forward an email with the original text and its attachments included, as a mail client does; an image the original's HTML shows (a signature's logo) stays inline in the quote. **Requires `to`** — forwarding never auto-selects recipients the way `draft_reply` does. Optionally add message body, `cc`, `bcc`, `attachments` and `replaces_uid`. |
 | `draft_email` | Compose a new email from scratch with `to`, `subject`, `body`, `cc`, `bcc`, `attachments`, and `replaces_uid`. |
 | `list_drafts` | List pending drafts in the account's Drafts folder (newest first). Supports `limit` / `offset` pagination and returns `total` (all drafts) alongside `returned`. `compact: true` trims each row as in `list_emails` and keeps the `message_id` after the `uid`, since Outlook saves every draft it opens under a new UID and the same Message-ID. That is the handle by which `search_emails` finds it again. Useful for tracking drafts awaiting manual send. |
@@ -800,7 +800,7 @@ One layer above, `tests/e2e_mcp_all_tools.py` exercises **every one of the 19 to
 ```bash
 ./test-server.sh                     # fresh container (run right before — the sub-day search asserts a 1-hour window)
 cargo build --release                # or nix build, then pass result/bin/imap-mcp-rs
-python3 tests/e2e_mcp_all_tools.py target/release/imap-mcp-rs   # 103 checks across all 19 tools
+python3 tests/e2e_mcp_all_tools.py target/release/imap-mcp-rs   # 104 checks across all 19 tools
 podman rm -f imap-test
 ```
 
@@ -848,7 +848,7 @@ src/
 tests/
 ├── integration_greenmail.rs  End-to-end tests against GreenMail container (26 tests, `#[ignore]`-gated)
 └── e2e_mcp_all_tools.py      MCP-layer end-to-end round: all 19 tools as real JSON-RPC calls, then
-                              two accounts and two read-only accounts (103 checks)
+                              two accounts and two read-only accounts (104 checks)
 mcp-tool-test/gemma/          Measurement kit for small models: mail world, request catalog, runners
                               (see "Measuring with a small model")
 ```

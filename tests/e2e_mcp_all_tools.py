@@ -372,6 +372,16 @@ ok(
     [e["subject"] for e in everywhere.get("emails", [])] == ["E2E sent probe"],
     str(everywhere)[:300],
 )
+# A reply to an email of the user's own goes to those it went to, as mail
+# programs answer one: built from its From, it went to the user alone.
+_sent_uid = (in_sent.get("emails") or [{}])[0].get("uid", 0)
+own_reply = call("draft_reply", {"folder": "Sent", "uid": _sent_uid, "body": "Nachtrag"})
+ok(
+    "draft_reply to an email of the user's own: to its recipients",
+    own_reply.get("to") == ["kunde@example.com"] and own_reply.get("cc") == [],
+    str({k: own_reply.get(k) for k in ("to", "cc", "error")}),
+)
+call("delete_draft", {"uids": [own_reply.get("uid", 0)]})
 _other.select("Sent")
 _typ, _found = _other.uid("SEARCH", None, "HEADER", "Message-ID", "e2e-sent@example.com")
 for _uid in _found[0].split():

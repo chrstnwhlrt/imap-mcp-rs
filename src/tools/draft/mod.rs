@@ -1158,7 +1158,10 @@ pub async fn delete_draft(server: &ImapMcpServer, req: DeleteDraftRequest) -> To
 /// The reply goes where the sender asks replies to go: the `Reply-To`
 /// addresses when the original names any, as every mail client reads it,
 /// otherwise its `From`. Ignoring `Reply-To` sent replies to a `noreply@`
-/// sender instead of the service desk the mail named.
+/// sender instead of the service desk the mail named. An email of the
+/// user's own (its `From` is `from`) is answered to those it went to, its
+/// `To` without the user, as mail programs answer one: built from its
+/// `From`, a reply to the user's own sent email went to the user alone.
 ///
 /// In reply-all, the user's own `from` address is excluded (no self-addressed
 /// drafts) and entries without an address (a bare group name, a display name
@@ -1177,13 +1180,24 @@ fn build_reply_recipients(
         .iter()
         .filter(|a| !a.address.is_empty())
         .collect();
-    let primary = if named.is_empty() {
+    let own = original
+        .from
+        .as_ref()
+        .is_some_and(|a| a.address.eq_ignore_ascii_case(from));
+    let recipients: Vec<&crate::email::EmailAddress> = original
+        .to
+        .iter()
+        .filter(|a| !a.address.is_empty() && !a.address.eq_ignore_ascii_case(from))
+        .collect();
+    let primary = if !named.is_empty() {
+        named
+    } else if own && !recipients.is_empty() {
+        recipients
+    } else {
         match original.from.as_ref() {
             Some(a) if !a.address.is_empty() => vec![a],
             _ => return Err("Cannot reply: original email has no sender address"),
         }
-    } else {
-        named
     };
 
     let mut seen = std::collections::HashSet::new();
@@ -2465,6 +2479,39 @@ mod tests {
             .find(|l| l.starts_with("References: "))
             .expect("References header");
         assert_eq!(refs, "References: <m1@example.com> <m2@example.com>");
+    }
+
+    /// An email of the user's own is answered to those it went to, as mail
+    /// programs do; reply-all adds its copy. One the user sent only to
+    /// themselves still goes to the user.
+    #[test]
+    fn a_reply_to_an_email_of_the_users_own_goes_to_its_recipients() {
+        let original = email(
+            "Angebot",
+            Some("ME@example.com"),
+            vec!["kunde@example.com", "me@example.com", "chef@example.com"],
+            vec!["carol@example.com", "me@example.com"],
+        );
+        let (to, cc) = build_reply_recipients(&original, false, "me@example.com", vec![]).unwrap();
+        assert_eq!(
+            addresses_only(&to),
+            ["kunde@example.com", "chef@example.com"]
+        );
+        assert_eq!(cc, vec![]);
+        let (to, cc) = build_reply_recipients(&original, true, "me@example.com", vec![]).unwrap();
+        assert_eq!(
+            addresses_only(&to),
+            ["kunde@example.com", "chef@example.com"]
+        );
+        assert_eq!(addresses_only(&cc), ["carol@example.com"]);
+        let to_self = email(
+            "Notiz",
+            Some("me@example.com"),
+            vec!["me@example.com"],
+            vec![],
+        );
+        let (to, _) = build_reply_recipients(&to_self, false, "me@example.com", vec![]).unwrap();
+        assert_eq!(addresses_only(&to), ["me@example.com"]);
     }
 
     #[test]

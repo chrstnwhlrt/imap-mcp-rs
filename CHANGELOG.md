@@ -20,6 +20,12 @@ the MCP tool surface and the config format are the public API.
   the mail program was gone after the next revision. A revision now keeps
   the subject of the draft it replaces where that draft answers the same
   email, whatever `reply_all` says.
+- **A reply to an email of the user's own went to the user.** `draft_reply`
+  addressed a reply to the sender of the email it answers, so a reply to
+  the user's own sent email went to the user alone, where Outlook,
+  Thunderbird and Gmail address it to those the email went to. It now goes
+  to them, its `To` without the user, and reply-all adds its `Cc`. An email
+  the user sent only to themselves still goes to the user.
 
 ## 3.3.2
 
