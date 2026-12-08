@@ -457,12 +457,16 @@ const SAVED_AS_DRAFT: &str = "as a draft in Drafts; nothing was sent, the user s
 /// addresses and the subject again: Gemma failed twice on the missing
 /// `to` and `subject` before its third call carried them. The blind copies
 /// come along the same way: on 07.12.2026 the user set them on 18 replies
-/// by hand, and one reply went out without them.
+/// by hand, and one reply went out without them. A reply keeps its `To`
+/// and `Cc` too (see [`kept_reply_recipients`]).
 struct Revision {
     to: Vec<String>,
     cc: Vec<String>,
     bcc: Vec<String>,
     subject: String,
+    /// The email the draft answers (`In-Reply-To`), `None` for one that
+    /// answers none.
+    in_reply_to: Option<String>,
 }
 
 impl Revision {
@@ -492,6 +496,7 @@ impl Revision {
                 cc: draft.cc.iter().map(entry).collect(),
                 bcc: draft.bcc.iter().map(entry).collect(),
                 subject: draft.subject,
+                in_reply_to: draft.in_reply_to,
             }),
             Ok(None) => Err(error_json(&format!(
                 "There is no draft with uid {uid}, so nothing was saved. A mail program such as \
@@ -572,9 +577,8 @@ fn completed(
 /// gives none, those of the draft it replaces (`old`). The second value is
 /// what a given list leaves out of the old one, by address: a model that
 /// passed one address to add it removed the others, which the response
-/// then names (`bcc_warning`). A reply derives its `to` and `cc` from the
-/// email it answers, but never a blind copy, so this holds for all three
-/// tools alike.
+/// then names (`bcc_warning`). A blind copy never comes from the email a
+/// reply answers, so this holds for all three tools alike.
 fn kept_bcc(
     given: Option<Vec<String>>,
     old: Option<&[String]>,
@@ -746,12 +750,16 @@ pub async fn draft_reply(server: &ImapMcpServer, req: DraftReplyRequest) -> Tool
     let (original, _, quoted_images) =
         original_with_parts(&client_arc, &req.folder, req.uid, false).await?;
 
-    let reply_all = req.reply_all.unwrap_or(false);
-    let (to_list, cc_list) =
+    let kept = kept_reply_recipients(old.as_ref(), &original, req.reply_all, &extra_cc);
+    let (to_list, cc_list) = if let Some(pair) = kept {
+        pair
+    } else {
+        let reply_all = req.reply_all.unwrap_or(false);
         match build_reply_recipients(&original, reply_all, &acct.from, extra_cc) {
             Ok(pair) => pair,
             Err(e) => return Err(error_json(e)),
-        };
+        }
+    };
 
     let subject_raw = if has_reply_prefix(&original.subject) {
         original.subject.clone()
@@ -1199,6 +1207,47 @@ fn build_reply_recipients(
             .filter(|(_, addr)| seen.insert(addr.to_ascii_lowercase())),
     );
     Ok((to_list, cc_list))
+}
+
+/// The `(to_list, cc_list)` of a reply's revision that leaves out
+/// `reply_all`: the `To` and `Cc` of the draft it replaces, with `extra_cc`
+/// added to its copy, each address once. Built anew from the email it
+/// answers, a revision of a reply to everyone went to the sender alone when
+/// `reply_all` was left out, and the recipients the user had changed in the
+/// mail program were gone.
+///
+/// `None` where the reply builds them from the email it answers, as a new
+/// one does: without a draft to replace, with `reply_all` given, where that
+/// draft answers another email or none (a `replaces_uid` naming the wrong
+/// draft must not send this text to its recipients), or where its `To`
+/// is empty or its recipients do not read as addresses.
+fn kept_reply_recipients(
+    old: Option<&Revision>,
+    original: &EmailFull,
+    reply_all: Option<bool>,
+    extra_cc: &[Recipient],
+) -> Option<(Vec<Recipient>, Vec<Recipient>)> {
+    let old = old.filter(|_| reply_all.is_none())?;
+    let answers = old.in_reply_to.as_deref()?;
+    if original.message_id.as_deref() != Some(answers) {
+        return None;
+    }
+    let to = parse_recipients(Some(&old.to))
+        .ok()
+        .filter(|to| !to.is_empty())?;
+    let mut cc = parse_recipients(Some(&old.cc)).ok()?;
+    let mut seen: std::collections::HashSet<String> = to
+        .iter()
+        .chain(&cc)
+        .map(|(_, address)| address.to_ascii_lowercase())
+        .collect();
+    cc.extend(
+        extra_cc
+            .iter()
+            .filter(|(_, address)| seen.insert(address.to_ascii_lowercase()))
+            .cloned(),
+    );
+    Some((to, cc))
 }
 
 /// A draft recipient: optional display name + address, both already
@@ -2066,6 +2115,7 @@ mod tests {
             cc: list(&["carol@example.com"]),
             bcc: list(&["erin@example.com"]),
             subject: "Angebot".into(),
+            in_reply_to: None,
         };
         let (fields, dropped) = completed(given(None, None), Some(old())).unwrap();
         assert_eq!(fields.to, Some(list(&["Bob <bob@example.com>"])));
@@ -2441,6 +2491,71 @@ mod tests {
             addresses_only(&cc),
             vec!["dave@example.com", "me@example.com"]
         );
+    }
+
+    /// A revision of a reply that leaves out `reply_all` keeps the `To` and
+    /// `Cc` of the draft it replaces, a given `cc` added to its copy: built
+    /// anew, the revision of a reply to everyone went to the sender alone.
+    /// With `reply_all` given, or for a draft that answers another email or
+    /// none, the reply builds them from the email it answers.
+    #[test]
+    fn a_reply_revision_keeps_the_recipients_of_its_draft() {
+        let mut original = email(
+            "Angebot",
+            Some("alice@example.com"),
+            vec!["me@example.com", "bob@example.com"],
+            vec!["carol@example.com"],
+        );
+        original.message_id = Some("<o1@example.com>".to_string());
+        let draft = |in_reply_to: Option<&str>, to: &[&str]| Revision {
+            to: list(to),
+            cc: list(&["Carol <carol@example.com>"]),
+            bcc: vec![],
+            subject: "AW: Angebot".into(),
+            in_reply_to: in_reply_to.map(str::to_string),
+        };
+        let everyone = draft(
+            Some("<o1@example.com>"),
+            &["Alice <alice@example.com>", "bob@example.com"],
+        );
+        let (to, cc) = kept_reply_recipients(Some(&everyone), &original, None, &[]).expect("kept");
+        assert_eq!(
+            addresses_only(&to),
+            ["alice@example.com", "bob@example.com"]
+        );
+        assert_eq!(to[0].0.as_deref(), Some("Alice"));
+        assert_eq!(addresses_only(&cc), ["carol@example.com"]);
+        // A given cc adds to the copy, each address once.
+        let extra = parse_recipients(Some(&list(&[
+            "dave@example.com",
+            "CAROL@example.com",
+            "bob@example.com",
+        ])))
+        .unwrap();
+        let (_, cc) =
+            kept_reply_recipients(Some(&everyone), &original, None, &extra).expect("kept");
+        assert_eq!(
+            addresses_only(&cc),
+            ["carol@example.com", "dave@example.com"]
+        );
+        // Built anew: with reply_all given, without a draft, for a draft that
+        // answers another email or none, with an empty or unreadable To.
+        for reply_all in [Some(true), Some(false)] {
+            assert!(kept_reply_recipients(Some(&everyone), &original, reply_all, &[]).is_none());
+        }
+        assert!(kept_reply_recipients(None, &original, None, &[]).is_none());
+        for other in [
+            draft(Some("<x@example.com>"), &["bob@example.com"]),
+            draft(None, &["bob@example.com"]),
+            draft(Some("<o1@example.com>"), &[]),
+            draft(Some("<o1@example.com>"), &["Bob <>"]),
+        ] {
+            assert!(kept_reply_recipients(Some(&other), &original, None, &[]).is_none());
+        }
+        // An original without a Message-ID: nothing says the draft answers it.
+        let mut anonymous = original;
+        anonymous.message_id = None;
+        assert!(kept_reply_recipients(Some(&everyone), &anonymous, None, &[]).is_none());
     }
 
     /// A `replaces_uid` that turns out to be the UID the new draft was saved

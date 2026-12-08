@@ -2694,11 +2694,18 @@ mod tests {
     }
 
     /// A draft is found by its Message-ID, given with or without the angle
-    /// brackets a row shows; one with nothing in it is no criterion, since
+    /// brackets a row shows, also as HTML escapes, which a model once wrote
+    /// and then found nothing; one with nothing in it is no criterion, since
     /// an empty HEADER search would match every message.
     #[test]
     fn a_message_id_searches_the_header() {
-        for given in ["<d1@example.com>", "d1@example.com", " <d1@example.com> "] {
+        for given in [
+            "<d1@example.com>",
+            "d1@example.com",
+            " <d1@example.com> ",
+            "&lt;d1@example.com&gt;",
+            "&LT;d1@example.com&GT; ",
+        ] {
             let (criteria, _) = build(
                 &SearchEmailsRequest {
                     message_id: Some(given.into()),
@@ -2721,7 +2728,7 @@ mod tests {
             criteria,
             "CHARSET UTF-8 HEADER Message-ID {12+}\r\na@müller.de"
         );
-        for nothing in ["", "<>", " < > "] {
+        for nothing in ["", "<>", " < > ", "&lt;&gt;", "&lt;"] {
             let err = build_search_criteria(
                 &SearchEmailsRequest {
                     message_id: Some(nothing.into()),

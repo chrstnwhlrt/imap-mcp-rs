@@ -582,6 +582,66 @@ f_bcc = call(
     {"folder": "INBOX", "uid": uid0, "to": ["carol@example.com"], "bcc": ["erin@example.com"]},
 )
 ok("draft_forward: bcc", f_bcc.get("bcc") == ["erin@example.com"], str(f_bcc)[:300])
+# A revision of a reply that leaves out reply_all keeps the recipients of its
+# draft: built anew, the revision of a reply to everyone went to the sender
+# alone. A cc adds to its copy, reply_all builds them anew, and a draft that
+# answers another email lends none of its recipients.
+_other = imaplib.IMAP4_SSL("127.0.0.1", 3993, ssl_context=_ctx)
+_other.login("test", "password")
+_other.append(
+    "Steuer",
+    None,
+    None,
+    (
+        "From: Alice <alice@example.com>\r\nTo: test@localhost, Bob <bob@example.com>\r\n"
+        "Cc: Carol <carol@example.com>\r\nMessage-ID: <e2e-reply-all@example.com>\r\n"
+        "Subject: E2E reply all\r\n\r\nto everyone\r\n"
+    ).encode(),
+)
+_other.logout()
+_all_uid = next(
+    (r["uid"] for r in call("list_emails", {"folder": "Steuer"}).get("emails", []) if r["subject"] == "E2E reply all"),
+    0,
+)
+reply_args = {"folder": "Steuer", "uid": _all_uid}
+r_all = call("draft_reply", {**reply_args, "body": "An alle", "reply_all": True})
+r_kept = call("draft_reply", {**reply_args, "body": "An alle, kürzer", "replaces_uid": r_all.get("uid", 0)})
+ok(
+    "draft_reply revision without reply_all: the recipients of the draft it replaces",
+    r_all.get("to") == ["alice@example.com", "bob@example.com"]
+    and r_all.get("cc") == ["carol@example.com"]
+    and r_kept.get("to") == r_all.get("to")
+    and r_kept.get("cc") == r_all.get("cc")
+    and r_kept.get("replaced_uid") == r_all.get("uid"),
+    str({k: r_kept.get(k) for k in ("to", "cc", "replaced_uid", "error")}),
+)
+r_more = call(
+    "draft_reply",
+    {**reply_args, "body": "An alle, mit Dave", "cc": ["dave@example.com"], "replaces_uid": r_kept.get("uid", 0)},
+)
+ok(
+    "draft_reply revision with cc and without reply_all: the cc added to its copy",
+    r_more.get("to") == ["alice@example.com", "bob@example.com"]
+    and r_more.get("cc") == ["carol@example.com", "dave@example.com"],
+    str({k: r_more.get(k) for k in ("to", "cc", "error")}),
+)
+r_narrow = call(
+    "draft_reply", {**reply_args, "body": "Nur an Alice", "reply_all": False, "replaces_uid": r_more.get("uid", 0)}
+)
+ok(
+    "draft_reply revision with reply_all false: built anew, to the sender alone",
+    r_narrow.get("to") == ["alice@example.com"] and r_narrow.get("cc") == [],
+    str({k: r_narrow.get(k) for k in ("to", "cc", "error")}),
+)
+uid0_from = (inbox["emails"][0].get("from") or {}).get("address")
+r_cross = call(
+    "draft_reply", {"folder": "INBOX", "uid": uid0, "body": "Andere Mail", "replaces_uid": r_narrow.get("uid", 0)}
+)
+ok(
+    "draft_reply revision of a draft that answers another email: built from the email it answers",
+    uid0_from and r_cross.get("to") == [uid0_from] and r_cross.get("replaced_uid") == r_narrow.get("uid"),
+    str({k: r_cross.get(k) for k in ("to", "cc", "replaced_uid", "error")}) + f" uid0 from {uid0_from}",
+)
 # A replaces_uid that names no draft (a mail program saved it anew under
 # another uid) is the error, before anything is saved.
 drafts_before = call("list_drafts", {"limit": 1}).get("total")
@@ -632,7 +692,7 @@ ok(
 # --- 13 delete_draft (real + stale) ---
 written = [
     d1["uid"], r1["uid"], f1["uid"], f_att["uid"], pic["uid"], reply_pic["uid"], named["uid"],
-    cc_kept["uid"], r_bcc3["uid"], f_bcc["uid"], zero["uid"],
+    cc_kept["uid"], r_bcc3["uid"], f_bcc["uid"], zero["uid"], r_cross["uid"],
 ]
 del1 = call("delete_draft", {"uids": written})
 ok(
