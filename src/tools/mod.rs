@@ -66,20 +66,22 @@ pub(crate) fn error_fields(msg: &str) -> (String, bool) {
 }
 
 /// The wire name of the folder a call names (see
-/// [`ImapClient::resolve_folder`]: the name, its readable form or a role
-/// word); the error is the finished tool response.
+/// [`ImapClient::resolve_folder`]: the name, its readable form or its
+/// role); the error is the finished tool response.
 pub(crate) async fn folder_for(client: &mut ImapClient, requested: &str) -> Result<String, String> {
     let resolved = client.resolve_folder(requested).await;
     resolved.map_err(|e| error_json(&client.check_error(e).to_string()))
 }
 
-/// [`folder_for`] for the target of a move (see
+/// [`folder_for`] for the target of a move out of `source`, the wire name
+/// [`folder_for`] gave for the source (see
 /// [`ImapClient::resolve_target_folder`]).
 pub(crate) async fn target_folder_for(
     client: &mut ImapClient,
     requested: &str,
+    source: &str,
 ) -> Result<String, String> {
-    let resolved = client.resolve_target_folder(requested).await;
+    let resolved = client.resolve_target_folder(requested, source).await;
     resolved.map_err(|e| error_json(&client.check_error(e).to_string()))
 }
 

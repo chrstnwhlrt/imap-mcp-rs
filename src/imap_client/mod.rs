@@ -1263,7 +1263,7 @@ impl ImapClient {
                 if says_nonexistent(&err.to_string())
                     && let Some(names) = self.folder_list_without(folder).await
                 {
-                    return Err(unknown_folder_error(folder, &names, false));
+                    return Err(unknown_folder_error(folder, &names, None));
                 }
                 return Err(err);
             }
@@ -1302,24 +1302,26 @@ impl ImapClient {
     /// name with other characters is refused here: no wire name has them,
     /// IMAP encodes those as modified UTF-7.
     pub async fn resolve_folder(&mut self, requested: &str) -> Result<String> {
-        self.resolve(requested, false).await
+        self.resolve(requested, None).await
     }
 
-    /// [`Self::resolve_folder`] for the target of a move: where the account
-    /// may delete, the error for a missing target points at `delete_email`,
-    /// the way to the trash, as `move_emails` does for an ASCII name.
-    pub async fn resolve_target_folder(&mut self, requested: &str) -> Result<String> {
-        let trash_hint = self.may_delete();
-        self.resolve(requested, trash_hint).await
+    /// [`Self::resolve_folder`] for the target of a move out of `source`
+    /// (its wire name): where the account may delete and `delete_email`
+    /// would put the emails in the trash, the error for a missing target
+    /// points there, as `move_emails` does for an ASCII name (see
+    /// [`unknown_folder_error`]).
+    pub async fn resolve_target_folder(&mut self, requested: &str, source: &str) -> Result<String> {
+        let moved_from = self.may_delete().then_some(source);
+        self.resolve(requested, moved_from).await
     }
 
-    async fn resolve(&mut self, requested: &str, trash_hint: bool) -> Result<String> {
+    async fn resolve(&mut self, requested: &str, moved_from: Option<&str>) -> Result<String> {
         if let Some(name) = self.find_folder(requested).await? {
             return Ok(name);
         }
         if !requested.is_ascii() {
             let names = self.get_folder_names().await?;
-            return Err(unknown_folder_error(requested, &names, trash_hint));
+            return Err(unknown_folder_error(requested, &names, moved_from));
         }
         Ok(requested.to_string())
     }
@@ -2183,9 +2185,7 @@ impl ImapClient {
     /// Errors propagate so the outer wrapper sees connection failures.
     async fn find_folder_by_role_once(&mut self, candidates: &[&str]) -> Result<Option<String>> {
         let folders = self.get_folder_names_once().await?;
-        Ok(folders
-            .into_iter()
-            .find(|f| candidates.iter().any(|c| f.eq_ignore_ascii_case(c))))
+        Ok(first_named(&folders, candidates).cloned())
     }
 
     // ========== Write operations ==========
@@ -2243,7 +2243,8 @@ impl ImapClient {
         // after it, the move went on without a session and failed with "Not
         // connected to IMAP server", which reads as not retryable.
         if let Some(names) = self.folder_list_without(target).await {
-            return Err(unknown_folder_error(target, &names, self.may_delete()));
+            let moved_from = self.may_delete().then_some(folder);
+            return Err(unknown_folder_error(target, &names, moved_from));
         }
         self.ensure_live().await?;
         self.ensure_selected(folder).await?;
@@ -2636,9 +2637,7 @@ impl ImapClient {
     /// session stays in use with the LIST answer still due.
     async fn find_folder_by_role(&mut self, candidates: &[&str]) -> Result<Option<String>> {
         let folders = self.get_folder_names().await?;
-        Ok(folders
-            .into_iter()
-            .find(|f| candidates.iter().any(|c| f.eq_ignore_ascii_case(c))))
+        Ok(first_named(&folders, candidates).cloned())
     }
 
     /// Public accessor for the Drafts folder — thin wrapper over
@@ -2979,16 +2978,36 @@ fn says_nonexistent(message: &str) -> bool {
     .any(|phrase| lower.contains(phrase))
 }
 
+/// The first of `names` that is one of `candidates`, in any case: the
+/// folder of a role as [`ImapClient::find_folder_by_role`] finds it, the
+/// trash that `delete_email` moves to among them.
+fn first_named<'a>(names: &'a [String], candidates: &[&str]) -> Option<&'a String> {
+    names
+        .iter()
+        .find(|name| candidates.iter().any(|c| name.eq_ignore_ascii_case(c)))
+}
+
+/// Whether `delete_email` puts the emails of `source` (a wire name) in the
+/// trash: the account has a trash folder, the one
+/// [`ImapClient::delete_emails`] takes, and `source` is not that folder.
+/// Without one it moves nothing, and from the trash itself it refuses.
+fn delete_reaches_trash(source: &str, names: &[String]) -> bool {
+    first_named(names, TRASH_FOLDER_NAMES).is_some_and(|trash| !same_folder(trash, source))
+}
+
 /// The error for a folder the account does not have, naming the ones it has
 /// so the next call can take one instead of guessing again (see
-/// [`folder_names_shown`]). `trash_hint`: the folder is the target of a
-/// move and the account may delete, so the error can point at
-/// `delete_email` for a model looking for the trash. Said on a read, it
-/// pointed away from what was asked.
-fn unknown_folder_error(folder: &str, names: &[String], trash_hint: bool) -> anyhow::Error {
+/// [`folder_names_shown`]). `moved_from`: the folder is the target of a
+/// move out of that folder on an account that may delete. Where
+/// `delete_email` puts those emails in the trash ([`delete_reaches_trash`]),
+/// the error points there for a model looking for the trash. Said on a
+/// read, it pointed away from what was asked, and where `delete_email`
+/// refuses, away from anything that works: from the trash itself towards
+/// `permanent: true`, deleting for good what was to be put back.
+fn unknown_folder_error(folder: &str, names: &[String], moved_from: Option<&str>) -> anyhow::Error {
     // The last sentence names the next call: "use delete_email" alone made a
     // model tell the user which folder to use instead of making the call.
-    let trash = if trash_hint {
+    let trash = if moved_from.is_some_and(|source| delete_reaches_trash(source, names)) {
         " To move emails to the trash, call delete_email with the same folder and uids; it puts \
          them there."
     } else {
@@ -4130,6 +4149,67 @@ mod tests {
         assert!(!err.contains("move_email"), "{err}");
     }
 
+    /// A server that lists `folders` and takes every other command.
+    fn listing(folders: &'static [&'static str]) -> FakeAnswer {
+        use std::fmt::Write as _;
+        Arc::new(move |tag, word, _| match word {
+            "LIST" => {
+                let mut answer = String::new();
+                for folder in folders {
+                    write!(answer, "* LIST (\\HasNoChildren) \"/\" \"{folder}\"\r\n").unwrap();
+                }
+                write!(answer, "{tag} OK LIST completed\r\n").unwrap();
+                Some(answer)
+            }
+            _ => Some(format!("{tag} OK done\r\n")),
+        })
+    }
+
+    /// The missing target of a move points at `delete_email` only where
+    /// that call puts the emails in the trash. From the trash itself
+    /// `delete_email` refuses and names `permanent: true`: the hint led
+    /// from "put it back" towards deleting for good (rules of 10.12.2026:
+    /// no hint that leads elsewhere).
+    #[tokio::test]
+    async fn a_move_out_of_the_trash_is_not_pointed_at_delete_email() {
+        let mut client =
+            fake_client(fake_server(listing(&["INBOX", "Trash", "Rechnungen"])).await).await;
+        let err = client
+            .move_emails("Rechnungen", &[1], "Posteingang")
+            .await
+            .expect_err("no such target")
+            .to_string();
+        assert!(
+            err.ends_with(
+                "To move emails to the trash, call delete_email with the same folder and uids; \
+                 it puts them there."
+            ),
+            "{err}"
+        );
+        let err = client
+            .move_emails("Trash", &[1], "Posteingang")
+            .await
+            .expect_err("no such target")
+            .to_string();
+        assert!(
+            err.ends_with("Folders: INBOX, Rechnungen, Trash (role trash)."),
+            "{err}"
+        );
+    }
+
+    /// On an account without a trash folder `delete_email` moves nothing,
+    /// so the missing target of a move does not point there either.
+    #[tokio::test]
+    async fn a_move_on_an_account_without_trash_is_not_pointed_at_delete_email() {
+        let mut client = fake_client(fake_server(listing(&["INBOX", "Rechnungen"])).await).await;
+        let err = client
+            .move_emails("INBOX", &[1], "Papierkorb")
+            .await
+            .expect_err("no such target")
+            .to_string();
+        assert!(err.ends_with("Folders: INBOX, Rechnungen."), "{err}");
+    }
+
     /// A server that lists MOVE and still refuses UID MOVE with BAD has moved
     /// nothing: the move goes the old way, COPY, STORE and EXPUNGE, and
     /// reports the messages moved. Without the fallback such a server could
@@ -4509,30 +4589,53 @@ mod tests {
     /// parentheses, long lists cut with a pointer to `list_folders`.
     #[test]
     fn unknown_folder_error_names_the_folders_there_are() {
-        let names: Vec<String> = ["Rechnungen", "Entw&APw-rfe", "INBOX", "Gesendete Elemente"]
-            .iter()
-            .map(|s| (*s).to_string())
-            .collect();
-        let err = unknown_folder_error("Trash", &names, true).to_string();
+        let names: Vec<String> = [
+            "Rechnungen",
+            "Entw&APw-rfe",
+            "INBOX",
+            "Gel&APY-schte Elemente",
+            "Gesendete Elemente",
+        ]
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+        let err = unknown_folder_error("Archiv", &names, Some("INBOX")).to_string();
         assert_eq!(
             err,
-            "Folder \"Trash\" does not exist. Folders: INBOX, Entw&APw-rfe (Entwürfe, role \
-             drafts), Gesendete Elemente (role sent), Rechnungen. To move emails to the trash, \
-             call delete_email with the same folder and uids; it puts them there."
+            "Folder \"Archiv\" does not exist. Folders: INBOX, Entw&APw-rfe (Entwürfe, role \
+             drafts), Gel&APY-schte Elemente (Gelöschte Elemente, role trash), Gesendete \
+             Elemente (role sent), Rechnungen. To move emails to the trash, call delete_email \
+             with the same folder and uids; it puts them there."
         );
-        // An account that may not delete is not sent to delete_email.
-        let err = unknown_folder_error("Trash", &names, false).to_string();
+        // A read, or a move on an account that may not delete, is not sent
+        // to delete_email.
+        let err = unknown_folder_error("Archiv", &names, None).to_string();
         assert!(
             err.ends_with("Gesendete Elemente (role sent), Rechnungen."),
             "{err}"
         );
         let many: Vec<String> = (0..25).map(|i| format!("Ordner {i:02}")).collect();
-        let err = unknown_folder_error("X", &many, true).to_string();
+        let err = unknown_folder_error("X", &many, None).to_string();
         assert!(
             err.contains("Ordner 19 … and 5 more, see list_folders."),
             "{err}"
         );
         assert!(!err.contains("Ordner 20"), "{err}");
+    }
+
+    /// The pointer at `delete_email` follows the trash that call takes, the
+    /// first trash folder the server lists: out of that one it refuses, out
+    /// of any other folder it moves the emails there.
+    #[test]
+    fn the_pointer_at_delete_email_follows_the_trash_it_takes() {
+        let names: Vec<String> = ["INBOX", "Papierkorb", "Trash"]
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        assert!(delete_reaches_trash("INBOX", &names));
+        assert!(delete_reaches_trash("Trash", &names));
+        assert!(!delete_reaches_trash("Papierkorb", &names));
+        assert!(!delete_reaches_trash("INBOX", &names[..1]));
     }
 
     /// Models pass the readable name or the role instead of the wire name;
@@ -4689,7 +4792,7 @@ mod tests {
             .map(|s| (*s).to_string())
             .collect();
         assert_eq!(
-            unknown_folder_error("Papierkorb", &names, false).to_string(),
+            unknown_folder_error("Papierkorb", &names, None).to_string(),
             "Folder \"Papierkorb\" does not exist. Folders: INBOX, Entw&APw-rfe (Entwürfe, role \
              drafts), Gesendete Elemente (role sent), Rechnungen."
         );

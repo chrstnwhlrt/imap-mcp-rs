@@ -215,7 +215,7 @@ pub async fn move_email(server: &ImapMcpServer, req: MoveEmailRequest) -> ToolRe
     }
     let mut client = client_arc.lock().await;
     let folder = super::folder_for(&mut client, &req.folder).await?;
-    let target = super::target_folder_for(&mut client, &req.target_folder).await?;
+    let target = super::target_folder_for(&mut client, &req.target_folder, &folder).await?;
     match client.move_emails(&folder, &req.uids, &target).await {
         Ok(succeeded) => write_result(&account_name, &succeeded, &req.uids),
         Err(e) => Err(error_json(&client.check_error(e).to_string())),

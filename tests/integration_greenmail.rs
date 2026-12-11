@@ -1116,6 +1116,15 @@ async fn missing_folders_are_refused_with_the_existing_names() {
         .to_string();
     assert!(err.contains("\"Archiv\" does not exist"), "{err}");
     assert!(err.contains("call delete_email"), "{err}");
+    // Out of the trash itself delete_email refuses and names deleting for
+    // good: the error does not point there.
+    let err = client
+        .move_emails("Trash", &[uid], "Archiv")
+        .await
+        .expect_err("a missing target must be refused")
+        .to_string();
+    assert!(err.contains("\"Archiv\" does not exist"), "{err}");
+    assert!(!err.contains("delete_email"), "{err}");
     let (after, _, _) = client
         .list_emails("INBOX", 1, 0, false)
         .await

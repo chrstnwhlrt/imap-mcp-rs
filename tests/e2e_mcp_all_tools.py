@@ -901,6 +901,23 @@ ok(
 sent = call("list_emails", {"folder": "Sent", "limit": 10})
 moved_uid = next((r["uid"] for r in sent["emails"]), None)
 ok("move_email: arrived in Sent", moved_uid is not None, str(sent)[:150])
+# A missing target points at delete_email only where that call puts the emails
+# in the trash: out of the trash itself it refuses. "Müll" is refused while the
+# name is resolved, "Archiv" by the move; no UID exists, so nothing can move.
+to_bin = call("move_email", {"folder": "INBOX", "uids": [999999], "target_folder": "Müll"})
+from_bin = call("move_email", {"folder": "Trash", "uids": [999999], "target_folder": "Müll"})
+from_bin_ascii = call(
+    "move_email", {"folder": "Trash", "uids": [999999], "target_folder": "Archiv"}
+)
+ok(
+    "move_email to a missing folder: delete_email named only where it reaches the trash",
+    "call delete_email" in (to_bin.get("error") or "")
+    and "does not exist" in (from_bin.get("error") or "")
+    and "delete_email" not in from_bin["error"]
+    and "does not exist" in (from_bin_ascii.get("error") or "")
+    and "delete_email" not in from_bin_ascii["error"],
+    f"{str(to_bin)[:200]} {str(from_bin)[:200]} {str(from_bin_ascii)[:200]}",
+)
 
 # --- 19 delete_email (real + stale) ---
 de = call("delete_email", {"folder": "Sent", "uids": [moved_uid]})

@@ -71,10 +71,14 @@ in. `initialize` and `server/discover` are byte for byte those of 3.3.3.
   now asks for the account to write from.
 - **Every missing folder pointed at `delete_email`** where the account may
   delete, a read of a mistyped folder as well. Only the missing target of a
-  move does now.
+  move does now, and only where `delete_email` puts the emails in the trash.
+  On an account without a trash folder it moves nothing, and out of the
+  trash itself it refuses and names `permanent: true`: a model that was to
+  put an email back from the trash was pointed towards deleting it for
+  good.
 
-438 unit tests (435 in the library, three in the binary), 26 GreenMail
-integration tests and 114 checks in the MCP end-to-end script.
+441 unit tests (438 in the library, three in the binary), 26 GreenMail
+integration tests and 115 checks in the MCP end-to-end script.
 
 ## 3.3.3
 
