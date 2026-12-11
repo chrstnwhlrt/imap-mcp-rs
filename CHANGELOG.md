@@ -73,7 +73,7 @@ in. `initialize` and `server/discover` are byte for byte those of 3.3.3.
   delete, a read of a mistyped folder as well. Only the missing target of a
   move does now.
 
-437 unit tests (434 in the library, three in the binary), 26 GreenMail
+438 unit tests (435 in the library, three in the binary), 26 GreenMail
 integration tests and 114 checks in the MCP end-to-end script.
 
 ## 3.3.3

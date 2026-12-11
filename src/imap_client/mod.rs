@@ -4658,6 +4658,28 @@ mod tests {
         assert_eq!(resolve_folder_name("trash", &two_bins), None);
     }
 
+    /// A role that several folders have is refused with their names, and
+    /// only then: one folder with the role, or a word that names no role,
+    /// gives no such error.
+    #[test]
+    fn a_role_of_several_folders_is_refused_with_their_names() {
+        let two_bins: Vec<String> = ["INBOX", "Deleted Items", "[Gmail]/Trash", "Sent"]
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        assert_eq!(
+            role_of_several(" TRASH ", &two_bins)
+                .map(|e| e.to_string())
+                .as_deref(),
+            Some(
+                "Several folders have the role \"trash\": Deleted Items (role trash), \
+                 [Gmail]/Trash (role trash). Pass one of them by its name."
+            )
+        );
+        assert!(role_of_several("sent", &two_bins).is_none());
+        assert!(role_of_several("Papierkorb", &two_bins).is_none());
+    }
+
     /// The folder list of an error names each folder's role, the other way
     /// to pass it: a model that tried "Papierkorb" reads "role trash" there.
     #[test]
