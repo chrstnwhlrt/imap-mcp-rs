@@ -179,7 +179,9 @@ impl<T> Answers<T> {
             parts.push(format!("{account}: {error}"));
         }
         let folders = |names: &[String]| folder_names_shown(names);
-        if self.failed.is_empty() {
+        // "No account" only where more than one was asked: a call that
+        // named one account among several read that one alone.
+        if self.failed.is_empty() && self.missing.len() > 1 {
             let each: Vec<String> = self
                 .missing
                 .iter()
@@ -336,11 +338,17 @@ mod tests {
             "\"arbeit\" is an account: to read its inbox, pass account \"Arbeit\" and \
                  folder \"INBOX\"."
         ));
+        // One account read, the one a call named among several: the error
+        // speaks of it alone, the others were not asked.
         let drafts = error(&answers(&[], &[], &["Drafts"]), Asked::Drafts);
         assert_eq!(
             drafts,
+            "Drafts has no drafts folder the server knows by name (its folders: INBOX, Archiv)"
+        );
+        assert_eq!(
+            error(&answers(&[], &[], &["Privat", "Arbeit"]), Asked::Drafts),
             "No account has a drafts folder the server knows by name (such as Drafts or \
-             Entwürfe). Folders of Drafts: INBOX, Archiv."
+             Entwürfe). Folders of Privat: INBOX, Archiv. Folders of Arbeit: INBOX, Archiv."
         );
         let mixed = error(
             &answers(&[], &[("Arbeit", "Connection refused")], &["Privat"]),

@@ -1011,9 +1011,9 @@ fn parse_time_bound(
         )
     };
 
-    // Only the shapes the schema names: a month or day without its leading
-    // zero, or a time without its seconds' second digit, was taken as well
-    // (rules of 10.12.2026: no form the schema does not name).
+    // Only the shapes the schema names: a month, day, hour or second
+    // without its leading zero was taken as well (rules of 10.12.2026: no
+    // form the schema does not name).
     if raw.len() <= 10 {
         if !is_day_shape(raw) {
             return Err(err("not the shape YYYY-MM-DD"));
@@ -3565,6 +3565,7 @@ mod tests {
             "2026-1-5",
             "2026-01-5",
             "2026-1-05T10:00",
+            "2026-1-05T10:00:00",
             "2026-01-05T10:00:0",
             "2026-01-05T1:00",
             "2026-01-05T10:00+0100",

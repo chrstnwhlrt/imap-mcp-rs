@@ -41,8 +41,8 @@ in. `initialize` and `server/discover` are byte for byte those of 3.3.3.
 - **`since` and `before` take the shapes the schema names:** `YYYY-MM-DD`,
   or `YYYY-MM-DDTHH:MM` with optional seconds, local time unless followed by
   `Z` or `±HH:MM`. The schema named neither the seconds and the offset nor
-  that a time without one is local. A month or day without its leading zero
-  is refused.
+  that a time without one is local. A month, day, hour or second without its
+  leading zero is refused.
 - **A `limit` or `max_messages` of 0 is refused** instead of being raised to
   1.
 - **An `index` and a `filename` that name different attachments are
