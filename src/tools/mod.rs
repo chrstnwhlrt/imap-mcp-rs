@@ -427,7 +427,7 @@ impl ImapMcpServer {
     }
 
     #[tool(
-        description = "The folders of the user's mailbox, with how many emails and unread ones each holds. Pass a folder by its name; say its display_name where it has one. role marks the folders for drafts, sent mail and the trash.",
+        description = "The folders of the user's mailbox, with how many emails and unread ones each holds. Pass a folder by its name, or by its role: drafts, sent or trash. Say its display_name where it has one.",
         annotations(read_only_hint = true, open_world_hint = true)
     )]
     async fn list_folders(

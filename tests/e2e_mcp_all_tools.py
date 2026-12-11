@@ -932,6 +932,33 @@ ok(
 nulled = call("list_emails", {"folder": "INBOX", "since": None, "limit": 1})
 ok("an unknown parameter that is null asks for nothing", "error" not in nulled, str(nulled)[:200])
 
+# --- error path: forms the schema does not name are refused (rules of 10.12.) ---
+alias = call("search_emails", {"unread_only": True})
+ok(
+    "search_emails with unread_only: refused, naming is_read: false",
+    (alias.get("error") or "").startswith("search_emails has no parameter unread_only.")
+    and alias["error"].endswith("For unread emails only, pass is_read: false."),
+    str(alias)[:300],
+)
+zero = call("list_emails", {"folder": "INBOX", "limit": 0})
+ok(
+    "list_emails with limit 0: refused, not raised to 1",
+    "limit 0 lists nothing" in (zero.get("error") or ""),
+    str(zero)[:200],
+)
+escaped = call("search_emails", {"message_id": "&lt;abc@example.com&gt;"})
+ok(
+    "search_emails with an HTML-escaped message_id: refused with the form rows show",
+    "HTML escapes" in (escaped.get("error") or "") and "<abc@example.com>" in escaped["error"],
+    str(escaped)[:200],
+)
+unpadded = call("search_emails", {"since": "2026-1-5"})
+ok(
+    "search_emails with a date without leading zeros: refused",
+    "Invalid date \"2026-1-5\"" in (unpadded.get("error") or ""),
+    str(unpadded)[:200],
+)
+
 # --- error path: a missing folder reads as the server's text ---
 nf = call("list_emails", {"folder": "NoSuchFolder"})
 ok(
@@ -944,16 +971,24 @@ ok(
     str(nf),
 )
 
-# --- folder names as people say them: a role word, another case ---
-by_role = call("list_emails", {"folder": "Papierkorb", "limit": 5})
+# --- folder names as people say them: a role, another case, the readable name ---
+by_role = call("list_emails", {"folder": "trash", "limit": 5})
 by_case = call("list_emails", {"folder": "sent", "limit": 5})
 by_readable = call("list_emails", {"folder": "Bücher", "limit": 5})
 ok(
-    "list_emails: role word, other case and readable name resolve to the wire name",
+    "list_emails: role, other case and readable name resolve to the wire name",
     by_role.get("folder") == "Trash"
     and by_case.get("folder") == "Sent"
     and by_readable.get("folder") == "B&APw-cher",
     f"{str(by_role)[:120]} {str(by_case)[:120]} {str(by_readable)[:120]}",
+)
+
+# A German role word is no form the schema names: refused, with the roles listed.
+german = call("list_emails", {"folder": "Papierkorb", "limit": 5})
+ok(
+    "list_emails with a German role word: refused, the folders listed with their roles",
+    "Trash (role trash)" in (german.get("error") or "") and "delete_email" not in german["error"],
+    str(german)[:300],
 )
 
 # --- account_health (after real IMAP traffic) ---
@@ -1123,13 +1158,16 @@ ok(
 as_word = call("search_emails", {"from": "zweit", "is_read": False})
 ok(
     "a search for an account name: the hint points to the account",
-    (as_word.get("hint") or "").startswith('"zweit" is an account: to search it, pass account "Zweit".'),
+    (as_word.get("hint") or "").startswith(
+        '"zweit" is the name of an account; search terms match the emails, not the account they '
+        'are in. To search only that account, pass account "Zweit". '
+    ),
     str(as_word)[:200],
 )
 named_already = call("search_emails", {"account": "Zweit", "from": "zweit"})
 ok(
     "a search that names the account itself gets no pointer to it",
-    "is an account" not in (named_already.get("hint") or ""),
+    "is the name of an account" not in (named_already.get("hint") or ""),
     str(named_already)[:200],
 )
 as_folder = call("list_emails", {"folder": "Zweit"})
@@ -1139,6 +1177,14 @@ ok(
         '"Zweit" is an account: to read its inbox, pass account "Zweit" and folder "INBOX".'
     ),
     str(as_folder)[:200],
+)
+search_folder = call("search_emails", {"folder": "Zweit", "text": "Projekt"})
+ok(
+    "an account name passed as the folder of a search: pointed to the account, folder left out",
+    (search_folder.get("error") or "").startswith(
+        '"Zweit" is an account: to search it, pass account "Zweit" and leave out folder.'
+    ),
+    str(search_folder)[:200],
 )
 paged = call("list_emails", {"folder": "INBOX", "offset": 1})
 ok(

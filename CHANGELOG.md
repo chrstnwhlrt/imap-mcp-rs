@@ -3,6 +3,72 @@
 Notable changes per release. Versions follow [semantic versioning](https://semver.org):
 the MCP tool surface and the config format are the public API.
 
+## Unreleased
+
+Christian's rules of 10.12.2026 for the servers measured with Gemma: the
+interface stays strict, and an error that interprets what went wrong never
+leads down a wrong path. Every form the server takes is named in the schema
+or refused with what applies, and every hint holds in each case it appears
+in. `initialize` and `server/discover` are byte for byte those of 3.3.3.
+`tools/list` differs by the description of `list_folders` and of `folder` in
+`list_emails`, and of `folder`, `since`, `before` and `message_id` in
+`search_emails`.
+
+### Changed
+
+- **A folder is passed by its name or by its role.** The roles `drafts`,
+  `sent` and `trash`, as `list_folders` shows them, are named in the schema
+  (in the description of `list_folders` and of `folder` in `list_emails` and
+  `search_emails`). The role words in German and other spellings
+  (`Papierkorb`, `Gesendet`, `Posteingang`, `Entwuerfe`, `Müll` and the
+  rest) were named nowhere and are no longer taken. A role that several
+  folders have is refused with their names, where the first of them was
+  taken. The folder list of an error gives each folder's readable name and
+  its role, the other way to pass it.
+- **`search_emails` refuses `unread_only`**, a hidden alias of `is_read`,
+  under which `unread_only: false` even meant read emails only. The refusal
+  names `is_read: false`.
+- **A `message_id` with its angle brackets as HTML escapes is refused** with
+  the form rows show, where `&lt;` and `&gt;` counted as `<` and `>`. The
+  schema says that the brackets may be left out.
+- **`since` and `before` take the shapes the schema names:** `YYYY-MM-DD`,
+  or `YYYY-MM-DDTHH:MM` with optional seconds, local time unless followed by
+  `Z` or `±HH:MM`. The schema named neither the seconds and the offset nor
+  that a time without one is local. A month or day without its leading zero
+  is refused.
+- **A `limit` or `max_messages` of 0 is refused** instead of being raised to
+  1.
+- **An `index` and a `filename` that name different attachments are
+  refused**, where the index was taken without a word.
+
+### Fixed
+
+- **The hint for a search word that is the name of an account claimed what
+  it meant.** "is an account: to search it, pass account" could make a model
+  search the account without the word, for "Office" or "Arbeit" as words the
+  user looks for. It now says what is so: search terms match the emails, not
+  the account they are in.
+- **The pointer from `from` to `text` after an empty search** came without a
+  sender term as well.
+- **The hint for an account passed as the folder of a search** said to pass
+  folder INBOX, which narrowed the search to the inbox. It now says to leave
+  out folder. `list_drafts` said that no account had a folder "Drafts",
+  which nobody had asked for, and with one account asked the user to create
+  one. Drafts folders are found by name, so an account may have one the
+  server does not know: the error now says that no drafts folder known by
+  name was found.
+- **A recipient without an @ was called a name**, a mistyped address such as
+  `lena.example.org` as well. The error now gives the lookup for the case
+  that it is one.
+- **A new email without account asked for the account its row names.** It
+  now asks for the account to write from.
+- **Every missing folder pointed at `delete_email`** where the account may
+  delete, a read of a mistyped folder as well. Only the missing target of a
+  move does now.
+
+436 unit tests (433 in the library, three in the binary), 26 GreenMail
+integration tests and 114 checks in the MCP end-to-end script.
+
 ## 3.3.3
 
 A search with a filter the server cannot judge reads on until the page is

@@ -1295,8 +1295,8 @@ impl ImapClient {
     }
 
     /// The wire name of the folder a caller means, see
-    /// [`resolve_folder_name`]: the name itself, its readable form or a role
-    /// word. A miss in the cached folder list is checked against a fresh
+    /// [`resolve_folder_name`]: the name itself, its readable form or its
+    /// role. A miss in the cached folder list is checked against a fresh
     /// LIST. When nothing fits, an ASCII name is passed on unchanged (the
     /// server's refusal then turns into the error with the folder list), a
     /// name with other characters is refused here: no wire name has them,
@@ -1340,6 +1340,9 @@ impl ImapClient {
         }
         self.cached_folder_names = None;
         let names = self.get_folder_names().await?;
+        if let Some(several) = role_of_several(requested, &names) {
+            return Err(several);
+        }
         Ok(resolve_folder_name(requested, &names))
     }
 
@@ -2878,39 +2881,10 @@ pub struct FolderInfo {
     pub display_name: Option<String>,
 }
 
-/// Words that name a folder by its role, as people and models say them, and
-/// the role they stand for (the tags `detect_folder_role` gives).
-const ROLE_WORDS: &[(&str, &str)] = &[
-    ("inbox", "inbox"),
-    ("posteingang", "inbox"),
-    ("eingang", "inbox"),
-    ("drafts", "drafts"),
-    ("draft", "drafts"),
-    ("entwurf", "drafts"),
-    ("entwürfe", "drafts"),
-    ("entwuerfe", "drafts"),
-    ("sent", "sent"),
-    ("gesendet", "sent"),
-    ("gesendete", "sent"),
-    ("sent items", "sent"),
-    ("sent mail", "sent"),
-    ("gesendete elemente", "sent"),
-    ("gesendete objekte", "sent"),
-    ("trash", "trash"),
-    ("papierkorb", "trash"),
-    ("gelöscht", "trash"),
-    ("gelöschte", "trash"),
-    ("gelöschte elemente", "trash"),
-    ("gelöschte objekte", "trash"),
-    ("geloescht", "trash"),
-    ("geloeschte", "trash"),
-    ("geloeschte elemente", "trash"),
-    ("deleted", "trash"),
-    ("deleted items", "trash"),
-    ("bin", "trash"),
-    ("müll", "trash"),
-    ("mülleimer", "trash"),
-];
+/// The roles a folder can be passed by, as `list_folders` shows them (the
+/// tags [`detect_folder_role`] gives). Words for them in another language
+/// or spelling are not taken: the schema names these three.
+const ROLES: [&str; 3] = ["drafts", "sent", "trash"];
 
 /// The folder of `names` that `requested` means, or `None`. Tried in order,
 /// the first fit wins:
@@ -2918,13 +2892,15 @@ const ROLE_WORDS: &[(&str, &str)] = &[
 /// 2. a folder's readable name (`Entwürfe` for `Entw&APw-rfe`);
 /// 3. the wire or readable name in any case, when exactly one folder fits
 ///    (`rechnungen` for `Rechnungen`); with several it stops there, unresolved;
-/// 4. a role word in any case (`Papierkorb`, `trash`, `Entwurf`,
-///    `Posteingang` and the like, see `ROLE_WORDS`), resolved to the folder
-///    with that role.
+/// 4. a role as `list_folders` shows it, in any case (`drafts`, `sent`,
+///    `trash`), when exactly one folder has it; with several it stays
+///    unresolved (see [`role_of_several`]).
 ///
-/// Models pass what they show the user or what the user said: the readable
-/// name, which the server cannot select (Dovecot refuses it as "not valid
-/// mUTF-7"), or the role, which is not a name at all.
+/// Models pass what they show the user, the readable name, which the
+/// server cannot select (Dovecot refuses it as "not valid mUTF-7"), or the
+/// role, which the schema names beside the name. Role words in German or
+/// other spellings (`Papierkorb`, `Entwuerfe`) were taken as well, a form
+/// the schema named nowhere (rules of 10.12.2026).
 pub fn resolve_folder_name(requested: &str, names: &[String]) -> Option<String> {
     if let Some(name) = names.iter().find(|n| same_folder(n, requested)) {
         return Some(name.clone());
@@ -2948,20 +2924,38 @@ pub fn resolve_folder_name(requested: &str, names: &[String]) -> Option<String> 
         (Some(_), Some(_)) => return None,
         _ => {}
     }
-    let role = ROLE_WORDS
-        .iter()
-        .find(|(word, _)| *word == wanted)
-        .map(|(_, role)| *role)?;
-    if role == "inbox" {
-        return names
-            .iter()
-            .find(|n| n.eq_ignore_ascii_case("INBOX"))
-            .cloned();
+    match folders_with_role(requested, names).as_slice() {
+        [one] => Some((*one).clone()),
+        _ => None,
     }
+}
+
+/// The folders of `names` with the role `requested` names, when it names
+/// one of [`ROLES`] in any case; none otherwise.
+fn folders_with_role<'a>(requested: &str, names: &'a [String]) -> Vec<&'a String> {
+    let wanted = requested.trim().to_lowercase();
+    let Some(role) = ROLES.iter().find(|role| **role == wanted) else {
+        return Vec::new();
+    };
     names
         .iter()
-        .find(|n| detect_folder_role(n) == Some(role))
-        .cloned()
+        .filter(|name| detect_folder_role(name) == Some(*role))
+        .collect()
+}
+
+/// The error for a role that several folders have. Taking the first of
+/// them, as the role words did, guessed: none comes before the others, so
+/// the caller passes one by its name.
+fn role_of_several(requested: &str, names: &[String]) -> Option<anyhow::Error> {
+    let fits = folders_with_role(requested, names);
+    (fits.len() > 1).then(|| {
+        let shown: Vec<String> = fits.iter().map(|name| shown_folder(name)).collect();
+        anyhow::anyhow!(
+            "Several folders have the role \"{}\": {}. Pass one of them by its name.",
+            requested.trim().to_lowercase(),
+            shown.join(", ")
+        )
+    })
 }
 
 /// Whether a server's refusal says the mailbox is not there, in the wordings
@@ -3006,9 +3000,27 @@ fn unknown_folder_error(folder: &str, names: &[String], trash_hint: bool) -> any
     )
 }
 
-/// The folder names an error offers: INBOX first, then alphabetically, the
-/// readable name in parentheses where the wire name is encoded, at most 20
-/// of them.
+/// A folder as an error lists it: its wire name, and in parentheses its
+/// readable name where the wire name is encoded and its role where it has
+/// one, the other way to pass it.
+fn shown_folder(name: &str) -> String {
+    let notes: Vec<String> = [
+        safe_display_name(name),
+        detect_folder_role(name).map(|role| format!("role {role}")),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    if notes.is_empty() {
+        name.to_string()
+    } else {
+        format!("{name} ({})", notes.join(", "))
+    }
+}
+
+/// The folder names an error offers: INBOX first, then alphabetically,
+/// each with its readable name and its role as [`shown_folder`] gives
+/// them, at most 20 of them.
 pub fn folder_names_shown(names: &[String]) -> String {
     const SHOWN: usize = 20;
     let mut ordered: Vec<&String> = names.iter().collect();
@@ -3016,10 +3028,7 @@ pub fn folder_names_shown(names: &[String]) -> String {
     let shown: Vec<String> = ordered
         .iter()
         .take(SHOWN)
-        .map(|name| {
-            safe_display_name(name)
-                .map_or_else(|| (*name).clone(), |shown| format!("{name} ({shown})"))
-        })
+        .map(|name| shown_folder(name))
         .collect();
     let more = ordered.len().saturating_sub(SHOWN);
     let rest = if more > 0 {
@@ -3047,31 +3056,15 @@ fn safe_display_name(name: &str) -> Option<String> {
 }
 
 /// The SEARCH key for the email whose Message-ID is `id`, given with or
-/// without its angle brackets, also as the HTML escapes `&lt;` and `&gt;`;
-/// `None` when nothing of it is left, since `HEADER Message-ID ""` would
-/// match every message that has one. A model that wrote the brackets as
-/// HTML escapes got no match without a word: no Message-ID begins with
-/// `&lt;`.
+/// without its angle brackets; `None` when nothing of it is left, since
+/// `HEADER Message-ID ""` would match every message that has one. Brackets
+/// written as HTML escapes are refused before this (see `search_emails`).
 ///
 /// The id goes as an astring like every other search term: quoted where it
 /// is ASCII, a literal where it is not, which a quoted string cannot carry
 /// (`build_search_criteria` then puts `CHARSET UTF-8` in front). A draft
 /// whose domain has an umlaut has such an id.
 pub fn message_id_criterion(id: &str) -> Option<String> {
-    let mut id = id.trim();
-    if id
-        .get(..4)
-        .is_some_and(|head| head.eq_ignore_ascii_case("&lt;"))
-    {
-        id = &id[4..];
-    }
-    if let Some(at) = id.len().checked_sub(4)
-        && id
-            .get(at..)
-            .is_some_and(|tail| tail.eq_ignore_ascii_case("&gt;"))
-    {
-        id = &id[..at];
-    }
     let bare: String = id
         .trim()
         .trim_matches(|c| c == '<' || c == '>')
@@ -4523,13 +4516,16 @@ mod tests {
         let err = unknown_folder_error("Trash", &names, true).to_string();
         assert_eq!(
             err,
-            "Folder \"Trash\" does not exist. Folders: INBOX, Entw&APw-rfe (Entwürfe), \
-             Gesendete Elemente, Rechnungen. To move emails to the trash, call delete_email with \
-             the same folder and uids; it puts them there."
+            "Folder \"Trash\" does not exist. Folders: INBOX, Entw&APw-rfe (Entwürfe, role \
+             drafts), Gesendete Elemente (role sent), Rechnungen. To move emails to the trash, \
+             call delete_email with the same folder and uids; it puts them there."
         );
         // An account that may not delete is not sent to delete_email.
         let err = unknown_folder_error("Trash", &names, false).to_string();
-        assert!(err.ends_with("Gesendete Elemente, Rechnungen."), "{err}");
+        assert!(
+            err.ends_with("Gesendete Elemente (role sent), Rechnungen."),
+            "{err}"
+        );
         let many: Vec<String> = (0..25).map(|i| format!("Ordner {i:02}")).collect();
         let err = unknown_folder_error("X", &many, true).to_string();
         assert!(
@@ -4557,21 +4553,14 @@ mod tests {
         assert_eq!(resolve("Rechnungen").as_deref(), Some("Rechnungen"));
         assert_eq!(resolve("rechnungen").as_deref(), Some("Rechnungen"));
         assert_eq!(resolve("inbox").as_deref(), Some("INBOX"));
-        assert_eq!(resolve("Posteingang").as_deref(), Some("INBOX"));
         assert_eq!(resolve("Entwürfe").as_deref(), Some("Entw&APw-rfe"));
-        assert_eq!(resolve("DRAFT").as_deref(), Some("Entw&APw-rfe"));
         assert_eq!(
             resolve("gelöschte elemente").as_deref(),
             Some("Gel&APY-schte Elemente")
         );
-        assert_eq!(
-            resolve("Papierkorb").as_deref(),
-            Some("Gel&APY-schte Elemente")
-        );
         assert_eq!(resolve("Trash").as_deref(), Some("Gel&APY-schte Elemente"));
-        assert_eq!(resolve("Gesendet").as_deref(), Some("Gesendete Elemente"));
         assert_eq!(resolve("Archiv"), None);
-        // A real folder of that name wins over the role word.
+        // A real folder of that name wins over the role.
         let with_trash: Vec<String> = ["INBOX", "Trash", "Gel&APY-schte Elemente"]
             .iter()
             .map(|s| (*s).to_string())
@@ -4581,7 +4570,7 @@ mod tests {
             Some("Trash")
         );
         // Two folders differing only in case: no guess, not even through
-        // the role word the name also is.
+        // the role the name also is.
         let twins: Vec<String> = ["Projekt", "PROJEKT", "Trash", "TRASH"]
             .iter()
             .map(|s| (*s).to_string())
@@ -4602,22 +4591,86 @@ mod tests {
             Some("gel&APY-scht")
         );
         assert_eq!(resolve_folder_name("GELÖSCHT", &readable_twins), None);
-        // What people type: blanks around the name, umlauts spelled out,
-        // the full localized name of a folder that has another name here.
+        // Blanks around a name do not count.
         let plain: Vec<String> = ["INBOX", "Drafts", "Sent", "Trash"]
             .iter()
             .map(|s| (*s).to_string())
             .collect();
-        let resolve = |requested: &str| resolve_folder_name(requested, &plain);
-        assert_eq!(resolve(" Sent ").as_deref(), Some("Sent"));
-        assert_eq!(resolve("Entwuerfe").as_deref(), Some("Drafts"));
-        assert_eq!(resolve("geloescht").as_deref(), Some("Trash"));
-        assert_eq!(resolve("Geloeschte Elemente").as_deref(), Some("Trash"));
-        assert_eq!(resolve("Gelöschte Objekte").as_deref(), Some("Trash"));
-        assert_eq!(resolve("Gelöschte Elemente").as_deref(), Some("Trash"));
-        assert_eq!(resolve("Gesendete Objekte").as_deref(), Some("Sent"));
-        assert_eq!(resolve("Müll").as_deref(), Some("Trash"));
-        assert_eq!(resolve("Eingang").as_deref(), Some("INBOX"));
+        assert_eq!(
+            resolve_folder_name(" Sent ", &plain).as_deref(),
+            Some("Sent")
+        );
+    }
+
+    /// A folder is passed by its name or by its role, as `list_folders` shows
+    /// both. Words for a role in another language or spelling are named
+    /// nowhere in the schema and resolve to nothing (rules of 10.12.2026),
+    /// and a role that two folders have names neither of them.
+    #[test]
+    fn a_folder_resolves_by_its_name_or_by_the_role_list_folders_shows() {
+        let german: Vec<String> = [
+            "INBOX",
+            "Entw&APw-rfe",
+            "Gesendete Elemente",
+            "Gel&APY-schte Elemente",
+            "Rechnungen",
+        ]
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+        let resolve = |requested: &str| resolve_folder_name(requested, &german);
+        assert_eq!(resolve("trash").as_deref(), Some("Gel&APY-schte Elemente"));
+        assert_eq!(resolve("SENT").as_deref(), Some("Gesendete Elemente"));
+        assert_eq!(resolve(" drafts ").as_deref(), Some("Entw&APw-rfe"));
+        assert_eq!(resolve("Entwürfe").as_deref(), Some("Entw&APw-rfe"));
+        assert_eq!(resolve("inbox").as_deref(), Some("INBOX"));
+        for word in [
+            "Papierkorb",
+            "Gesendet",
+            "Posteingang",
+            "Eingang",
+            "Entwurf",
+            "Draft",
+            "Deleted",
+            "Müll",
+            "bin",
+            "gelöscht",
+        ] {
+            assert_eq!(resolve(word), None, "{word}");
+        }
+        let plain: Vec<String> = ["INBOX", "Drafts", "Sent", "Trash"]
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        for word in [
+            "Entwuerfe",
+            "geloescht",
+            "Gelöschte Elemente",
+            "Gesendete Objekte",
+            "Sent Items",
+        ] {
+            assert_eq!(resolve_folder_name(word, &plain), None, "{word}");
+        }
+        let two_bins: Vec<String> = ["INBOX", "Deleted Items", "[Gmail]/Trash"]
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        assert_eq!(resolve_folder_name("trash", &two_bins), None);
+    }
+
+    /// The folder list of an error names each folder's role, the other way
+    /// to pass it: a model that tried "Papierkorb" reads "role trash" there.
+    #[test]
+    fn the_folder_list_of_an_error_names_the_roles() {
+        let names: Vec<String> = ["Rechnungen", "Entw&APw-rfe", "INBOX", "Gesendete Elemente"]
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        assert_eq!(
+            unknown_folder_error("Papierkorb", &names, false).to_string(),
+            "Folder \"Papierkorb\" does not exist. Folders: INBOX, Entw&APw-rfe (Entwürfe, role \
+             drafts), Gesendete Elemente (role sent), Rechnungen."
+        );
     }
 
     #[test]

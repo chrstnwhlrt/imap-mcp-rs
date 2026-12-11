@@ -85,7 +85,9 @@ pub struct ListFoldersRequest {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct ListEmailsRequest {
-    #[schemars(description = "Folder name (e.g. \"INBOX\")")]
+    #[schemars(
+        description = "The folder: INBOX, a name from list_folders, or drafts, sent or trash."
+    )]
     pub folder: String,
     #[schemars(description = "Only show unread emails (default: false)")]
     pub unread_only: Option<bool>,
@@ -152,16 +154,18 @@ pub struct SearchEmailsRequest {
     #[schemars(description = "Words of the subject, case-insensitive.")]
     pub subject: Option<String>,
     #[schemars(
-        description = "Emails from this day on: YYYY-MM-DD, or YYYY-MM-DDTHH:MM from that time on."
+        description = "Emails from this day on: YYYY-MM-DD, or YYYY-MM-DDTHH:MM[:SS] from that time on, local time unless followed by Z or ±HH:MM."
     )]
     pub since: Option<String>,
     #[schemars(
-        description = "Emails before this day: YYYY-MM-DD, or YYYY-MM-DDTHH:MM before that time."
+        description = "Emails before this day: YYYY-MM-DD, or YYYY-MM-DDTHH:MM[:SS] before that time, local time unless followed by Z or ±HH:MM."
     )]
     pub before: Option<String>,
     #[schemars(description = "false for unread emails only, true for read ones only.")]
     pub is_read: Option<bool>,
-    #[schemars(description = "Only this folder; leave it out to search every folder.")]
+    #[schemars(
+        description = "Only this folder (INBOX, a name from list_folders, or drafts, sent or trash); leave it out to search every folder."
+    )]
     pub folder: Option<String>,
     #[schemars(description = "Part of a recipient's name or address.")]
     pub to: Option<String>,
@@ -200,7 +204,7 @@ pub struct SearchEmailsRequest {
     /// The handle that outlives the UID: Outlook saves every draft it
     /// opens anew, under a new UID and the same Message-ID.
     #[schemars(
-        description = "An email's message_id, as rows show it: finds the email again, also a draft that the mail program saved under a new uid."
+        description = "An email's message_id as rows show it, with or without the angle brackets: finds the email again, also a draft that the mail program saved under a new uid."
     )]
     pub message_id: Option<String>,
     #[schemars(description = "The account to search; leave it out to search all accounts.")]
@@ -954,6 +958,35 @@ struct TimeBound {
     unix: Option<i64>,
 }
 
+/// Whether `raw` is shaped `YYYY-MM-DD`: digits but for the two dashes.
+fn is_day_shape(raw: &str) -> bool {
+    raw.len() == 10
+        && raw.bytes().enumerate().all(|(i, b)| match i {
+            4 | 7 => b == b'-',
+            _ => b.is_ascii_digit(),
+        })
+}
+
+/// Whether `raw` is shaped `HH:MM` or `HH:MM:SS`.
+fn is_time_shape(raw: &str) -> bool {
+    matches!(raw.len(), 5 | 8)
+        && raw.bytes().enumerate().all(|(i, b)| match i {
+            2 | 5 => b == b':',
+            _ => b.is_ascii_digit(),
+        })
+}
+
+/// Whether `raw` is an offset as the schema names it: `Z` or `±HH:MM`.
+fn is_offset_shape(raw: &str) -> bool {
+    raw == "Z"
+        || (raw.len() == 6
+            && raw.bytes().enumerate().all(|(i, b)| match i {
+                0 => b == b'+' || b == b'-',
+                3 => b == b':',
+                _ => b.is_ascii_digit(),
+            }))
+}
+
 /// Parse a `since`/`before` value: plain `YYYY-MM-DD` (day-granular, as
 /// before) or with a time of day — `YYYY-MM-DDTHH:MM[:SS]`, optionally
 /// suffixed `Z` or `±HH:MM`. A zoneless time means the machine's local
@@ -971,20 +1004,25 @@ fn parse_time_bound(
     widen_earlier: bool,
     tz: &jiff::tz::TimeZone,
 ) -> Result<TimeBound, String> {
-    // The historic day-only form stays byte-compatible.
+    let err = |what: &str| {
+        format!(
+            "Invalid date \"{raw}\": {what}. Use YYYY-MM-DD, or \
+             YYYY-MM-DDTHH:MM[:SS] (local time), optionally with Z or ±HH:MM"
+        )
+    };
+
+    // Only the shapes the schema names: a month or day without its leading
+    // zero, or a time without its seconds' second digit, was taken as well
+    // (rules of 10.12.2026: no form the schema does not name).
     if raw.len() <= 10 {
+        if !is_day_shape(raw) {
+            return Err(err("not the shape YYYY-MM-DD"));
+        }
         return Ok(TimeBound {
             imap_date: iso_to_imap_date(raw).map_err(|e| e.to_string())?,
             unix: None,
         });
     }
-
-    let err = |what: &str| {
-        format!(
-            "Invalid date-time \"{raw}\": {what}. Use YYYY-MM-DD, or \
-             YYYY-MM-DDTHH:MM[:SS] (local time), optionally with Z or ±HH:MM"
-        )
-    };
 
     // Split an explicit offset off the stem; `Z` means +00:00. A `-` only
     // counts as an offset after the date part (byte 10 on). `get` instead of
@@ -993,11 +1031,20 @@ fn parse_time_bound(
     let Some(tail) = raw.get(10..) else {
         return Err(err("unparseable date or time part"));
     };
-    let (stem, offset) = match tail.find(['Z', '+', '-']).map(|i| i + 10) {
-        Some(i) if raw.as_bytes()[i] == b'Z' => (&raw[..i], Some("+00:00".to_string())),
-        Some(i) => (&raw[..i], Some(raw[i..].to_string())),
-        None => (raw, None),
-    };
+    let (stem, given_offset) = tail
+        .find(['Z', '+', '-'])
+        .map_or((raw, None), |i| (&raw[..i + 10], Some(&raw[i + 10..])));
+    let shaped = stem.get(..10).is_some_and(is_day_shape)
+        && stem.as_bytes().get(10) == Some(&b'T')
+        && stem.get(11..).is_some_and(is_time_shape)
+        && given_offset.is_none_or(is_offset_shape);
+    if !shaped {
+        return Err(err(
+            "not the shape YYYY-MM-DDTHH:MM or YYYY-MM-DDTHH:MM:SS, with Z or ±HH:MM after it \
+             if any",
+        ));
+    }
+    let offset = given_offset.map(|o| if o == "Z" { "+00:00" } else { o });
     // Seconds are optional in the input, mandatory for strptime.
     let stem = if stem.len() == 16 {
         format!("{stem}:00")
@@ -1307,12 +1354,13 @@ fn build_search_criteria(
             );
         }
     }
-    if let Some(criterion) = req
-        .message_id
-        .as_deref()
-        .and_then(crate::imap_client::message_id_criterion)
-    {
-        parts.push(criterion);
+    if let Some(id) = req.message_id.as_deref() {
+        if let Some(refusal) = escaped_message_id(id) {
+            return Err(refusal);
+        }
+        if let Some(criterion) = crate::imap_client::message_id_criterion(id) {
+            parts.push(criterion);
+        }
     }
     let tz = jiff::tz::TimeZone::system();
     // Where the date criteria stand in `parts`, and their keyword in a sent
@@ -1645,6 +1693,36 @@ impl Search<'_> {
             .max(u32::try_from(rows.len()).unwrap_or(u32::MAX));
         Answer::Done((rows, matched))
     }
+}
+
+/// The refusal of a `message_id` whose angle brackets come as the HTML
+/// escapes `&lt;` and `&gt;`, with the form rows show. Taking them for `<`
+/// and `>` was a form the schema did not name (rules of 10.12.2026); a
+/// model once wrote one that way and found nothing.
+fn escaped_message_id(id: &str) -> Option<String> {
+    let given = id.trim();
+    let mut bare = given;
+    let head = bare
+        .get(..4)
+        .is_some_and(|h| h.eq_ignore_ascii_case("&lt;"));
+    if head {
+        bare = &bare[4..];
+    }
+    let tail = bare
+        .len()
+        .checked_sub(4)
+        .and_then(|at| bare.get(at..))
+        .is_some_and(|t| t.eq_ignore_ascii_case("&gt;"));
+    if tail {
+        bare = &bare[..bare.len() - 4];
+    }
+    (head || tail).then(|| {
+        format!(
+            "message_id \"{given}\" has its angle brackets as HTML escapes: pass it as rows show \
+             it, <{}>.",
+            bare.trim().trim_matches(['<', '>'])
+        )
+    })
 }
 
 /// Whether the request looks for one email: a `message_id` that leaves an
@@ -2992,18 +3070,11 @@ mod tests {
     }
 
     /// A draft is found by its Message-ID, given with or without the angle
-    /// brackets a row shows, also as HTML escapes, which a model once wrote
-    /// and then found nothing; one with nothing in it is no criterion, since
+    /// brackets a row shows; one with nothing in it is no criterion, since
     /// an empty HEADER search would match every message.
     #[test]
     fn a_message_id_searches_the_header() {
-        for given in [
-            "<d1@example.com>",
-            "d1@example.com",
-            " <d1@example.com> ",
-            "&lt;d1@example.com&gt;",
-            "&LT;d1@example.com&GT; ",
-        ] {
+        for given in ["<d1@example.com>", "d1@example.com", " <d1@example.com> "] {
             let (criteria, _) = build(
                 &SearchEmailsRequest {
                     message_id: Some(given.into()),
@@ -3026,7 +3097,7 @@ mod tests {
             criteria,
             "CHARSET UTF-8 HEADER Message-ID {12+}\r\na@müller.de"
         );
-        for nothing in ["", "<>", " < > ", "&lt;&gt;", "&lt;"] {
+        for nothing in ["", "<>", " < > "] {
             let err = build_search_criteria(
                 &SearchEmailsRequest {
                     message_id: Some(nothing.into()),
@@ -3053,8 +3124,7 @@ mod tests {
             ..empty_req()
         };
         assert!(looks_for_one_email(&with(Some("<d1@example.com>"))));
-        assert!(looks_for_one_email(&with(Some("&lt;d1@example.com&gt;"))));
-        for nothing in [None, Some(""), Some("<>"), Some("&lt;&gt;")] {
+        for nothing in [None, Some(""), Some("<>")] {
             assert!(!looks_for_one_email(&with(nothing)), "{nothing:?}");
         }
     }
@@ -3484,6 +3554,59 @@ mod tests {
         // The case of the finding: SENTBEFORE 9-Dec, the email of 00:10 kept.
         let b = parse_time_bound("2026-12-08T00:30", false, &reader).unwrap();
         assert_eq!(b.imap_date, "9-Dec-2026");
+    }
+
+    /// A date in a shape the schema does not name is refused, a month or a
+    /// day without its leading zero among them: taken, it was a form named
+    /// nowhere (rules of 10.12.2026). The shapes it names all pass.
+    #[test]
+    fn time_bounds_take_only_the_shapes_the_schema_names() {
+        for bad in [
+            "2026-1-5",
+            "2026-01-5",
+            "2026-1-05T10:00",
+            "2026-01-05T10:00:0",
+            "2026-01-05T1:00",
+            "2026-01-05T10:00+0100",
+        ] {
+            let err = parse_time_bound(bad, true, &cest()).unwrap_err();
+            assert!(err.contains(bad) && err.contains("YYYY-MM-DD"), "{err}");
+        }
+        for good in [
+            "2026-01-05",
+            "2026-01-05T10:00",
+            "2026-01-05T10:00:30",
+            "2026-01-05T10:00Z",
+            "2026-01-05T10:00:30+01:00",
+            "2026-01-05T10:00-05:00",
+        ] {
+            assert!(parse_time_bound(good, true, &cest()).is_ok(), "{good}");
+        }
+    }
+
+    /// A `message_id` with its angle brackets as HTML escapes is refused with
+    /// the form rows show: taking `&lt;` for `<` was a form the schema did
+    /// not name (rules of 10.12.2026).
+    #[test]
+    fn a_message_id_with_html_escapes_is_refused() {
+        for given in [
+            "&lt;d1@example.com&gt;",
+            "&LT;d1@example.com&GT; ",
+            "&lt;d1@example.com",
+        ] {
+            let err = build_search_criteria(
+                &SearchEmailsRequest {
+                    message_id: Some(given.into()),
+                    ..empty_req()
+                },
+                false,
+            )
+            .unwrap_err();
+            assert!(
+                err.contains("HTML escapes") && err.contains("<d1@example.com>"),
+                "{given}: {err}"
+            );
+        }
     }
 
     #[test]

@@ -782,6 +782,44 @@ mod tests {
         }
     }
 
+    /// Every form the server takes is named in the schema (rules of
+    /// 10.12.2026): the roles a folder is passed by, a `message_id` without
+    /// its angle brackets, seconds and an offset in a time, and that a time
+    /// without an offset is local.
+    #[test]
+    fn the_schema_names_every_form_the_server_takes() {
+        let tools = served(&config(&[account("Privat", "")]));
+        let param = |name: &str, p: &str| {
+            tool(&tools, name).input_schema["properties"][p]["description"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+        let folders = tool(&tools, "list_folders")
+            .description
+            .as_deref()
+            .unwrap()
+            .to_string();
+        assert!(
+            folders.contains("or by its role: drafts, sent or trash"),
+            "{folders}"
+        );
+        for name in ["list_emails", "search_emails"] {
+            let text = param(name, "folder");
+            assert!(text.contains("drafts, sent or trash"), "{name}: {text}");
+        }
+        let id = param("search_emails", "message_id");
+        assert!(id.contains("with or without the angle brackets"), "{id}");
+        for p in ["since", "before"] {
+            let text = param("search_emails", p);
+            assert!(
+                text.contains("YYYY-MM-DDTHH:MM[:SS]")
+                    && text.contains("local time unless followed by Z or ±HH:MM"),
+                "{p}: {text}"
+            );
+        }
+    }
+
     /// Keywords go, parameters of the same name stay.
     #[test]
     fn stripping_keeps_parameters_named_like_keywords() {
