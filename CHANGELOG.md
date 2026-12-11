@@ -59,7 +59,8 @@ in. `initialize` and `server/discover` are byte for byte those of 3.3.3.
   sender term as well.
 - **The hint for an account passed as the folder of a search** said to pass
   folder INBOX, which narrowed the search to the inbox. It now says to leave
-  out folder. `list_drafts` said that no account had a folder "Drafts",
+  out folder. A listing is pointed at the account's inbox only where the
+  account lists INBOX: left out of `allowed_folders`, INBOX is refused. `list_drafts` said that no account had a folder "Drafts",
   which nobody had asked for, and with one account asked the user to create
   one. Drafts folders are found by name, so an account may have one the
   server does not know: the error now says that no drafts folder known by
@@ -72,12 +73,12 @@ in. `initialize` and `server/discover` are byte for byte those of 3.3.3.
 - **Every missing folder pointed at `delete_email`** where the account may
   delete, a read of a mistyped folder as well. Only the missing target of a
   move does now, and only where `delete_email` puts the emails in the trash.
-  On an account without a trash folder it moves nothing, and out of the
-  trash itself it refuses and names `permanent: true`: a model that was to
-  put an email back from the trash was pointed towards deleting it for
-  good.
+  On an account without a trash folder it moves nothing, and out of a
+  folder named as a trash it refuses and names `permanent: true`: a model
+  that was to put an email back from the trash was pointed towards
+  deleting it for good.
 
-441 unit tests (438 in the library, three in the binary), 26 GreenMail
+442 unit tests (439 in the library, three in the binary), 26 GreenMail
 integration tests and 115 checks in the MCP end-to-end script.
 
 ## 3.3.3

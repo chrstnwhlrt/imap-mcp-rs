@@ -2988,11 +2988,12 @@ fn first_named<'a>(names: &'a [String], candidates: &[&str]) -> Option<&'a Strin
 }
 
 /// Whether `delete_email` puts the emails of `source` (a wire name) in the
-/// trash: the account has a trash folder, the one
-/// [`ImapClient::delete_emails`] takes, and `source` is not that folder.
-/// Without one it moves nothing, and from the trash itself it refuses.
+/// trash: the account has a trash folder, the first of which
+/// [`ImapClient::delete_emails`] moves to, and `source` is not named as a
+/// trash. Without one it moves nothing, and out of every folder named as a
+/// trash the tool refuses, not only out of the one it moves to.
 fn delete_reaches_trash(source: &str, names: &[String]) -> bool {
-    first_named(names, TRASH_FOLDER_NAMES).is_some_and(|trash| !same_folder(trash, source))
+    first_named(names, TRASH_FOLDER_NAMES).is_some() && detect_folder_role(source) != Some("trash")
 }
 
 /// The error for a folder the account does not have, naming the ones it has
@@ -3002,7 +3003,7 @@ fn delete_reaches_trash(source: &str, names: &[String]) -> bool {
 /// `delete_email` puts those emails in the trash ([`delete_reaches_trash`]),
 /// the error points there for a model looking for the trash. Said on a
 /// read, it pointed away from what was asked, and where `delete_email`
-/// refuses, away from anything that works: from the trash itself towards
+/// refuses, away from anything that works: out of a trash folder towards
 /// `permanent: true`, deleting for good what was to be put back.
 fn unknown_folder_error(folder: &str, names: &[String], moved_from: Option<&str>) -> anyhow::Error {
     // The last sentence names the next call: "use delete_email" alone made a
@@ -4195,6 +4196,19 @@ mod tests {
             err.ends_with("Folders: INBOX, Rechnungen, Trash (role trash)."),
             "{err}"
         );
+        // delete_email refuses for every folder named as a trash, also one
+        // that is not the trash it moves to.
+        let mut two_bins =
+            fake_client(fake_server(listing(&["INBOX", "Papierkorb", "Trash"])).await).await;
+        let err = two_bins
+            .move_emails("Trash", &[1], "Posteingang")
+            .await
+            .expect_err("no such target")
+            .to_string();
+        assert!(
+            err.ends_with("Folders: INBOX, Papierkorb (role trash), Trash (role trash)."),
+            "{err}"
+        );
     }
 
     /// On an account without a trash folder `delete_email` moves nothing,
@@ -4623,18 +4637,20 @@ mod tests {
         assert!(!err.contains("Ordner 20"), "{err}");
     }
 
-    /// The pointer at `delete_email` follows the trash that call takes, the
-    /// first trash folder the server lists: out of that one it refuses, out
-    /// of any other folder it moves the emails there.
+    /// The pointer at `delete_email` follows what that tool does: out of
+    /// any folder not named as a trash it moves the emails to the trash,
+    /// out of every folder named as one it refuses, and without a trash
+    /// folder it moves nothing.
     #[test]
-    fn the_pointer_at_delete_email_follows_the_trash_it_takes() {
-        let names: Vec<String> = ["INBOX", "Papierkorb", "Trash"]
+    fn the_pointer_at_delete_email_follows_what_that_tool_does() {
+        let names: Vec<String> = ["INBOX", "Papierkorb", "Trash", "Rechnungen"]
             .iter()
             .map(|s| (*s).to_string())
             .collect();
         assert!(delete_reaches_trash("INBOX", &names));
-        assert!(delete_reaches_trash("Trash", &names));
+        assert!(delete_reaches_trash("Rechnungen", &names));
         assert!(!delete_reaches_trash("Papierkorb", &names));
+        assert!(!delete_reaches_trash("Trash", &names));
         assert!(!delete_reaches_trash("INBOX", &names[..1]));
     }
 

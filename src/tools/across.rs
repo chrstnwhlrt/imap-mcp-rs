@@ -137,15 +137,22 @@ impl<T> Answers<T> {
                 self.missing
                     .iter()
                     .find(|(account, _)| account.to_lowercase() == wanted)
-                    .map(|(account, _)| match asked {
-                        Asked::Search(_) => format!(
+                    .and_then(|(account, names)| match asked {
+                        Asked::Search(_) => Some(format!(
                             "\"{folder}\" is an account: to search it, pass account \
                              \"{account}\" and leave out folder. "
-                        ),
-                        _ => format!(
-                            "\"{folder}\" is an account: to read its inbox, pass account \
-                             \"{account}\" and folder \"INBOX\". "
-                        ),
+                        )),
+                        // The inbox only where the account lists it: left
+                        // out of `allowed_folders`, INBOX is refused.
+                        _ => names
+                            .iter()
+                            .any(|name| name.eq_ignore_ascii_case("INBOX"))
+                            .then(|| {
+                                format!(
+                                    "\"{folder}\" is an account: to read its inbox, pass account \
+                                     \"{account}\" and folder \"INBOX\". "
+                                )
+                            }),
                     })
             }
             // The server chose the folder: the caller passed none that an
@@ -358,6 +365,33 @@ mod tests {
             mixed,
             "Arbeit: Connection refused; Privat has no drafts folder the server knows by name \
              (its folders: INBOX, Archiv)"
+        );
+    }
+
+    /// The way to an account's inbox is offered only where that account
+    /// lists INBOX: left out of its `allowed_folders`, INBOX is refused, and
+    /// the hint led there (rules of 10.12.2026: never a wrong path). To
+    /// search the account needs no inbox.
+    #[test]
+    fn the_way_to_an_inbox_is_offered_only_where_the_account_lists_it() {
+        let error = |answers: &Answers<u32>, asked| {
+            let v: Value = serde_json::from_str(&answers.nothing_read(asked)).unwrap();
+            v["error"].as_str().unwrap().to_string()
+        };
+        let mut two = answers(&[], &[], &["Privat", "Arbeit"]);
+        two.missing[1].1 = vec!["Rechnungen".into()];
+        let list = error(&two, Asked::List("arbeit"));
+        assert!(
+            list.starts_with("No account has the folder \"arbeit\"."),
+            "{list}"
+        );
+        let search = error(&two, Asked::Search("arbeit"));
+        assert!(
+            search.starts_with(
+                "\"arbeit\" is an account: to search it, pass account \"Arbeit\" and leave out \
+                 folder."
+            ),
+            "{search}"
         );
     }
 
