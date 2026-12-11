@@ -86,6 +86,7 @@ Christians Regeln vom 10.12.2026: Die Schnittstelle bleibt strikt, auch wo Nachs
 - `unread_only` bei `search_emails` (bisher verborgener Alias) wird abgelehnt, mit dem Hinweis auf `is_read: false`.
 - Eine `message_id` mit `&lt;`/`&gt;` wird abgelehnt, mit der Form, die Zeilen zeigen. Das Schema sagt, dass die Klammern fehlen dürfen.
 - `since`/`before`: Das Schema nennt Sekunden, Ortszeit und `Z`/`±HH:MM`. Tage ohne führende Null werden abgelehnt.
+- Was eine Revision mit `replaces_uid` übernimmt, steht jetzt in der Beschreibung von `replaces_uid` bei allen drei Entwurfswerkzeugen. Das Verhalten selbst bleibt.
 - Neue Hinweistexte: Ein Suchwort, das ein Konto heißt, bekommt eine Feststellung statt einer Unterstellung, die Suche mit einem Kontonamen als Ordner bekommt "leave out folder", und der Empfängerfehler sagt "If it is a name".
 
 Vor einem Release misst otomo das gegen Gemma und Claude. Kippen Fälle mit deutschen Ordnerwörtern ("Was liegt im Papierkorb?"), entscheidet Christian, ob deutsche Rollennamen als feste Liste ins Schema kommen.

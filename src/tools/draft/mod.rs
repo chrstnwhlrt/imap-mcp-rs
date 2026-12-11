@@ -249,7 +249,7 @@ pub struct DraftReplyRequest {
     )]
     pub attachments: Option<Vec<AttachmentSpec>>,
     #[schemars(
-        description = "To change a draft the user already has: its uid from list_drafts. The new version takes its place."
+        description = "To change a draft the user already has: its uid from list_drafts. The new version takes its place and keeps its bcc where bcc is left out; replying to the same email, it also keeps its subject and, where reply_all is left out, its recipients, to which cc adds."
     )]
     pub replaces_uid: Option<u32>,
 }
@@ -280,7 +280,7 @@ pub struct DraftForwardRequest {
     )]
     pub attachments: Option<Vec<AttachmentSpec>>,
     #[schemars(
-        description = "To change a draft the user already has: its uid from list_drafts. The new version takes its place."
+        description = "To change a draft the user already has: its uid from list_drafts. The new version takes its place and keeps what it leaves out of to, cc and bcc."
     )]
     pub replaces_uid: Option<u32>,
 }
@@ -315,7 +315,7 @@ pub struct DraftEmailRequest {
     )]
     pub attachments: Option<Vec<AttachmentSpec>>,
     #[schemars(
-        description = "To change a draft the user already has: its uid from list_drafts. The new version takes its place."
+        description = "To change a draft the user already has: its uid from list_drafts. The new version takes its place and keeps what it leaves out of to, subject, cc and bcc."
     )]
     pub replaces_uid: Option<u32>,
 }

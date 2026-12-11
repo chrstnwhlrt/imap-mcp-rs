@@ -820,6 +820,40 @@ mod tests {
         }
     }
 
+    /// What a revision keeps of the draft it replaces is in the schema: it
+    /// came in for Gemma with "the schemas are unchanged", and a model that
+    /// left out cc to drop the copy got the old one back without a word
+    /// (rules of 10.12.2026).
+    #[test]
+    fn the_schema_names_what_a_revision_keeps() {
+        let tools = served(&config(&[account("Privat", "")]));
+        let replaces = |name: &str| {
+            tool(&tools, name).input_schema["properties"]["replaces_uid"]["description"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+        assert!(
+            replaces("draft_email")
+                .ends_with("keeps what it leaves out of to, subject, cc and bcc."),
+            "{}",
+            replaces("draft_email")
+        );
+        assert!(
+            replaces("draft_forward").ends_with("keeps what it leaves out of to, cc and bcc."),
+            "{}",
+            replaces("draft_forward")
+        );
+        assert!(
+            replaces("draft_reply").ends_with(
+                "keeps its bcc where bcc is left out; replying to the same email, it also keeps \
+                 its subject and, where reply_all is left out, its recipients, to which cc adds."
+            ),
+            "{}",
+            replaces("draft_reply")
+        );
+    }
+
     /// Keywords go, parameters of the same name stay.
     #[test]
     fn stripping_keeps_parameters_named_like_keywords() {

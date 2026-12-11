@@ -10,9 +10,9 @@ interface stays strict, and an error that interprets what went wrong never
 leads down a wrong path. Every form the server takes is named in the schema
 or refused with what applies, and every hint holds in each case it appears
 in. `initialize` and `server/discover` are byte for byte those of 3.3.3.
-`tools/list` differs by the description of `list_folders` and of `folder` in
-`list_emails`, and of `folder`, `since`, `before` and `message_id` in
-`search_emails`.
+`tools/list` differs by the description of `list_folders`, of `folder` in
+`list_emails`, of `folder`, `since`, `before` and `message_id` in
+`search_emails`, and of `replaces_uid` in the three draft tools.
 
 ### Changed
 
@@ -25,6 +25,13 @@ in. `initialize` and `server/discover` are byte for byte those of 3.3.3.
   folders have is refused with their names, where the first of them was
   taken. The folder list of an error gives each folder's readable name and
   its role, the other way to pass it.
+- **The schema says what a revision keeps.** A draft written with
+  `replaces_uid` keeps what it leaves out of `to`, `subject`, `cc` and `bcc`
+  of the draft it replaces, a reply to the same email also its subject and,
+  where `reply_all` is left out, its recipients. That came in for Gemma with
+  the schemas unchanged, so a model that left out `cc` to drop the copy got
+  it back without a word. The descriptions of `replaces_uid` now say it;
+  `cc: []` drops the copy.
 - **`search_emails` refuses `unread_only`**, a hidden alias of `is_read`,
   under which `unread_only: false` even meant read emails only. The refusal
   names `is_read: false`.
@@ -66,7 +73,7 @@ in. `initialize` and `server/discover` are byte for byte those of 3.3.3.
   delete, a read of a mistyped folder as well. Only the missing target of a
   move does now.
 
-436 unit tests (433 in the library, three in the binary), 26 GreenMail
+437 unit tests (434 in the library, three in the binary), 26 GreenMail
 integration tests and 114 checks in the MCP end-to-end script.
 
 ## 3.3.3
