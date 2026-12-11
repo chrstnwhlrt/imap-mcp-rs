@@ -60,11 +60,11 @@ in. `initialize` and `server/discover` are byte for byte those of 3.3.3.
 - **The hint for an account passed as the folder of a search** said to pass
   folder INBOX, which narrowed the search to the inbox. It now says to leave
   out folder. A listing is pointed at the account's inbox only where the
-  account lists INBOX: left out of `allowed_folders`, INBOX is refused. `list_drafts` said that no account had a folder "Drafts",
-  which nobody had asked for, and with one account asked the user to create
-  one. Drafts folders are found by name, so an account may have one the
-  server does not know: the error now says that no drafts folder known by
-  name was found.
+  account lists INBOX: left out of `allowed_folders`, INBOX is refused.
+  `list_drafts` said that no account had a folder "Drafts", which nobody had
+  asked for, and with one account asked the user to create one. Drafts
+  folders are found by name, so an account may have one the server does not
+  know: the error now says that no drafts folder known by name was found.
 - **A recipient without an @ was called a name**, a mistyped address such as
   `lena.example.org` as well. The error now gives the lookup for the case
   that it is one.

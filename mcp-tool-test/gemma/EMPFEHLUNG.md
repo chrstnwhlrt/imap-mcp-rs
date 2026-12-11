@@ -78,7 +78,7 @@ Seit 3.3.3 geht eine Antwort auf eine eigene gesendete Mail an deren Empfänger,
 
 Im Katalog kippten zwei Fälle, je einer in jede Richtung, beide ohne Bezug zu `draft_reply`. Auf die eigene Mail antwortete Gemma in keinem Lauf. Bei Jonas schrieb Gemma jedes Mal eine neue Mail. Bei Mama fand Gemma mit dem alten Text die Mail dreimal nicht und fragte nach dem Betreff, mit dem neuen schrieb Gemma dreimal eine neue Mail und antwortete einmal auf Mamas Mail im Posteingang. Claude antwortete mit beiden Texten bei Mama auf die eigene gesendete Mail und bei Jonas auf seine letzte Mail. Der neue Text wurde übernommen, weil er keinem der beiden Modelle schadet und die Beschreibung damit wieder stimmt.
 
-## Strikte Schnittstelle (Regeln vom 10.12.2026, noch nicht gemessen)
+## Strikte Schnittstelle (Regeln vom 10.12.2026, gemessen am 11.12.2026)
 
 Christians Regeln vom 10.12.2026: Die Schnittstelle bleibt strikt, auch wo Nachsicht Gemmas Trefferquote hebt, und ein Fehlertext, der deutet, führt nie auf eine falsche Fährte. Eine Form, die das Schema nicht nennt, steht jetzt im Schema oder wird mit dem abgelehnt, was gilt. Für Gemma ändert sich dabei:
 
@@ -89,7 +89,11 @@ Christians Regeln vom 10.12.2026: Die Schnittstelle bleibt strikt, auch wo Nachs
 - Was eine Revision mit `replaces_uid` übernimmt, steht jetzt in der Beschreibung von `replaces_uid` bei allen drei Entwurfswerkzeugen. Das Verhalten selbst bleibt.
 - Neue Hinweistexte: Ein Suchwort, das ein Konto heißt, bekommt eine Feststellung statt einer Unterstellung, die Suche mit einem Kontonamen als Ordner bekommt "leave out folder", und der Empfängerfehler sagt "If it is a name".
 
-Vor einem Release misst otomo das gegen Gemma und Claude. Kippen Fälle mit deutschen Ordnerwörtern ("Was liegt im Papierkorb?"), entscheidet Christian, ob deutsche Rollennamen als feste Liste ins Schema kommen.
+otomo hat den Stand c58f2e9 am 11.12.2026 gegen 3.3.3 gemessen, mit je zwei Läufen. Gemma kam im Katalog auf 62 von 66 Bitten (3.3.3: 61) und bei den zurückgehaltenen auf 24 von 28 (3.3.3: 26), Claude in beiden Ständen auf 28 von 28. Die zwei Läufe, die bei den zurückgehaltenen Bitten fehlen, hängen an keiner abgelehnten Form. Bei "Leg die Telekom-Rechnung zurück in den Posteingang." suchte Gemma in INBOX, bekam den richtigen Hinweis, `folder` wegzulassen, und wiederholte denselben Aufruf. Unter 3.3.3 stand im Hinweis zusätzlich der Teil zu `text` statt `from`, der ohne Absenderbegriff nicht passt, und Gemma suchte danach ohne `folder`. Bei "Was hat Jonas zuletzt geschrieben?" wählte Gemma `compact` und antwortete ohne den Inhalt der Mail. Der Text zu `compact` ist unverändert, Gemma nahm es unter c58f2e9 in zwei von 150 Aufrufen und unter 3.3.3 in keinem von 158.
+
+Christian hat am 11.12.2026 entschieden, dass MCPs beim Lesen keine Wörter annehmen. Deutsche Rollennamen kommen deshalb nicht als feste Liste ins Schema.
+
+Nach der Messung kamen zwei Korrekturen dazu (71950be, 834277a). Der Hinweis auf `delete_email` nach einem fehlenden Verschiebeziel steht nur noch, wo `delete_email` die Mails wirklich in den Papierkorb legt, und der Hinweis auf den Posteingang eines Kontos nur, wo das Konto INBOX zeigt. In einer eigenen Kopie der Welt gaben alle 201 aufgezeichneten Aufrufe der Messung mit c58f2e9 und 834277a dieselben Antworten. Ausgenommen sind die Message-ID neuer Entwürfe und die Uhrzeit eines eben angelegten Entwurfs, die jeder Lauf neu vergibt. Nach otomos Vorgabe gilt die Messung damit auch für 834277a.
 
 ## Was gewirkt hat
 
