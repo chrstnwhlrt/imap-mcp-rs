@@ -1099,6 +1099,10 @@ async fn missing_folders_are_refused_with_the_existing_names() {
         err.contains("Folders: INBOX, B&APw-cher (Bücher), Drafts"),
         "{err}"
     );
+    // A read is not pointed at delete_email, though the account may delete:
+    // the way to the trash belongs to a move whose target is missing (rules
+    // of 10.12.2026: no hint that leads elsewhere).
+    assert!(!err.contains("delete_email"), "{err}");
 
     let (rows, _, _) = client
         .list_emails("INBOX", 1, 0, false)
@@ -1111,6 +1115,16 @@ async fn missing_folders_are_refused_with_the_existing_names() {
         .expect_err("a missing target must be refused")
         .to_string();
     assert!(err.contains("\"Archiv\" does not exist"), "{err}");
+    assert!(err.contains("call delete_email"), "{err}");
+    // Out of the trash itself delete_email refuses and names deleting for
+    // good: the error does not point there.
+    let err = client
+        .move_emails("Trash", &[uid], "Archiv")
+        .await
+        .expect_err("a missing target must be refused")
+        .to_string();
+    assert!(err.contains("\"Archiv\" does not exist"), "{err}");
+    assert!(!err.contains("delete_email"), "{err}");
     let (after, _, _) = client
         .list_emails("INBOX", 1, 0, false)
         .await
@@ -1124,9 +1138,10 @@ async fn missing_folders_are_refused_with_the_existing_names() {
 }
 
 /// Folder names as models pass them resolve to the wire name: another case,
-/// the readable form of an encoded name, a role word. A name nothing fits
-/// passes through when it is ASCII (the server's refusal follows) and is
-/// refused with the folder list otherwise.
+/// the readable form of an encoded name, a role as `list_folders` shows it.
+/// A name nothing fits passes through when it is ASCII (the server's refusal
+/// follows) and is refused with the folder list otherwise; a role word in
+/// German is such a name (rules of 10.12.2026).
 #[tokio::test]
 #[ignore = "requires GreenMail via ./test-server.sh"]
 async fn folder_names_resolve_as_people_say_them() {
@@ -1137,9 +1152,10 @@ async fn folder_names_resolve_as_people_say_them() {
         ("trash", "Trash"),
         ("Bücher", "B&APw-cher"),
         ("BÜCHER", "B&APw-cher"),
-        ("Papierkorb", "Trash"),
-        ("Entwürfe", "Drafts"),
-        ("Gesendete Elemente", "Sent"),
+        ("SENT", "Sent"),
+        ("drafts", "Drafts"),
+        ("Papierkorb", "Papierkorb"),
+        ("Gesendete Elemente", "Gesendete Elemente"),
     ] {
         let resolved = client
             .resolve_folder(requested)
@@ -1159,17 +1175,21 @@ async fn folder_names_resolve_as_people_say_them() {
         .to_string();
     assert!(err.contains("\"Größe\" does not exist"), "{err}");
     assert!(err.contains("Folders: INBOX"), "{err}");
+    assert!(!err.contains("delete_email"), "{err}");
+    let err = client
+        .resolve_folder("Entwürfe")
+        .await
+        .expect_err("a German role word is no folder name here")
+        .to_string();
+    assert!(err.contains("Drafts (role drafts)"), "{err}");
 
     // A read over several accounts asks without an error: the wire name,
     // or none when the account lacks the folder, ASCII or not.
     assert_eq!(
-        client
-            .find_folder("Papierkorb")
-            .await
-            .expect("lookup failed"),
+        client.find_folder("trash").await.expect("lookup failed"),
         Some("Trash".to_string())
     );
-    for missing in ["NoSuchFolder", "Größe"] {
+    for missing in ["NoSuchFolder", "Größe", "Papierkorb"] {
         assert_eq!(
             client.find_folder(missing).await.expect("lookup failed"),
             None,

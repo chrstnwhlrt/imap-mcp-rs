@@ -190,9 +190,9 @@ pub async fn move_email(server: &ImapMcpServer, req: MoveEmailRequest) -> ToolRe
     let account_name = config.name.clone();
     // Checked before the preview too: a dry run must not promise a move the
     // real call refuses (see `ImapClient::move_emails`). By the names as
-    // given — the preview makes no IMAP call, so a role word the real call
-    // resolves to the source folder ("Posteingang" for INBOX) is caught only
-    // there.
+    // given — the preview makes no IMAP call, so a role the real call
+    // resolves to the source folder ("sent" for "Gesendete Elemente") is
+    // caught only there.
     if crate::imap_client::same_folder(&req.folder, &req.target_folder) {
         return Err(error_json(&format!(
             "Source and target folder are the same (\"{}\") — there is nothing to move",
@@ -215,7 +215,7 @@ pub async fn move_email(server: &ImapMcpServer, req: MoveEmailRequest) -> ToolRe
     }
     let mut client = client_arc.lock().await;
     let folder = super::folder_for(&mut client, &req.folder).await?;
-    let target = super::folder_for(&mut client, &req.target_folder).await?;
+    let target = super::target_folder_for(&mut client, &req.target_folder, &folder).await?;
     match client.move_emails(&folder, &req.uids, &target).await {
         Ok(succeeded) => write_result(&account_name, &succeeded, &req.uids),
         Err(e) => Err(error_json(&client.check_error(e).to_string())),
@@ -337,8 +337,8 @@ pub async fn delete_email(server: &ImapMcpServer, req: DeleteEmailRequest) -> To
     // The refusal the real call makes for the Trash folder itself (see
     // `ImapClient::delete_emails`), decided from the folder name here so the
     // preview stays IMAP-free and does not promise a move the call refuses.
-    // A name only the real call resolves to the trash (a role word such as
-    // "Müll") is refused there.
+    // A name that only the real call resolves to the trash is refused
+    // there.
     if !permanent && crate::imap_client::detect_folder_role(&req.folder) == Some("trash") {
         return Err(error_json(&format!(
             "\"{}\" is the Trash folder — moving its messages to Trash changes nothing. Pass \

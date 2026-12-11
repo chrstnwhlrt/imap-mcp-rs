@@ -249,7 +249,7 @@ pub struct DraftReplyRequest {
     )]
     pub attachments: Option<Vec<AttachmentSpec>>,
     #[schemars(
-        description = "To change a draft the user already has: its uid from list_drafts. The new version takes its place."
+        description = "To change a draft the user already has: its uid from list_drafts. The new version takes its place and keeps its bcc where bcc is left out; replying to the same email, it also keeps its subject and, where reply_all is left out, its recipients, to which cc adds."
     )]
     pub replaces_uid: Option<u32>,
 }
@@ -280,7 +280,7 @@ pub struct DraftForwardRequest {
     )]
     pub attachments: Option<Vec<AttachmentSpec>>,
     #[schemars(
-        description = "To change a draft the user already has: its uid from list_drafts. The new version takes its place."
+        description = "To change a draft the user already has: its uid from list_drafts. The new version takes its place and keeps what it leaves out of to, cc and bcc."
     )]
     pub replaces_uid: Option<u32>,
 }
@@ -315,7 +315,7 @@ pub struct DraftEmailRequest {
     )]
     pub attachments: Option<Vec<AttachmentSpec>>,
     #[schemars(
-        description = "To change a draft the user already has: its uid from list_drafts. The new version takes its place."
+        description = "To change a draft the user already has: its uid from list_drafts. The new version takes its place and keeps what it leaves out of to, subject, cc and bcc."
     )]
     pub replaces_uid: Option<u32>,
 }
@@ -997,7 +997,7 @@ pub async fn draft_forward(server: &ImapMcpServer, req: DraftForwardRequest) -> 
 }
 
 pub async fn draft_email(server: &ImapMcpServer, req: DraftEmailRequest) -> ToolResult {
-    let (account_config, client_arc) = match server.resolve_client(req.account.as_deref()) {
+    let (account_config, client_arc) = match server.resolve_sender(req.account.as_deref()) {
         Ok(r) => r,
         Err(e) => return Err(error_json(&e)),
     };
@@ -1770,12 +1770,14 @@ fn parse_recipient(raw: &str) -> Result<Recipient, String> {
         .any(|c| c.is_whitespace() || matches!(c, '<' | '>' | ',' | ';' | '"'));
     if !well_formed {
         // A bare name is what a model passes when it only heard the name:
-        // say where the address comes from, not just how one looks.
+        // say where the address comes from, not just how one looks. Said as
+        // a condition, since an entry without an @ may as well be a
+        // mistyped address (`lena.example.org`), which no sender is named.
         if name.is_none() && !addr.is_empty() && !addr.contains('@') {
             return Err(format!(
-                "Invalid recipient \"{entry}\": a name alone is not an address. Look it up first \
-                 (search_emails with from: \"{entry}\" shows the address of the sender), then pass \
-                 \"{entry} <address>\""
+                "Invalid recipient \"{entry}\": it has no @, so it is not an address. If it is a \
+                 name, look the address up first (search_emails with from: \"{entry}\" shows the \
+                 address of the sender), then pass \"{entry} <address>\""
             ));
         }
         return Err(format!(
@@ -2795,12 +2797,81 @@ mod tests {
     fn parse_recipient_names_the_lookup_for_a_bare_name() {
         for name in ["Ben", "Selin Kaya"] {
             let err = parse_recipient(name).unwrap_err();
-            assert!(err.contains("a name alone is not an address"), "{err}");
+            assert!(
+                err.contains("If it is a name, look the address up"),
+                "{err}"
+            );
             assert!(err.contains(&format!("from: \"{name}\"")), "{err}");
         }
         // A broken address keeps the format hint.
         let err = parse_recipient("a@b@c").unwrap_err();
         assert!(err.contains("expected an address like"), "{err}");
+    }
+
+    /// An entry without an @ may be a name or a mistyped address. The error
+    /// says what is so and gives the lookup for the case that it is a name,
+    /// without calling "lena.example.org" a name: the lookup would search
+    /// for a sender of that name (rules of 10.12.2026: no false detection).
+    #[test]
+    fn parse_recipient_calls_no_entry_a_name_that_may_be_an_address() {
+        for entry in ["Ben", "Selin Kaya", "lena.example.org"] {
+            let err = parse_recipient(entry).unwrap_err();
+            assert!(!err.contains("a name alone"), "{err}");
+            assert_eq!(
+                err,
+                format!(
+                    "Invalid recipient \"{entry}\": it has no @, so it is not an address. If it \
+                     is a name, look the address up first (search_emails with from: \"{entry}\" \
+                     shows the address of the sender), then pass \"{entry} <address>\""
+                )
+            );
+        }
+    }
+
+    /// A new email has no row to take its account from: the error for a
+    /// left-out account says which one it needs, the account to write from.
+    #[tokio::test]
+    async fn a_new_email_without_account_asks_for_the_account_to_write_from() {
+        let config: crate::config::ServerConfig = toml::from_str(
+            "[[accounts]]\nname = \"Privat\"\nhost = \"127.0.0.1\"\nport = 1\n\
+             username = \"p@h\"\nauth_method = \"password\"\npassword = \"p\"\n\
+             [[accounts]]\nname = \"Arbeit\"\nhost = \"127.0.0.1\"\nport = 1\n\
+             username = \"a@h\"\nauth_method = \"password\"\npassword = \"p\"\n",
+        )
+        .expect("test config");
+        let clients = config
+            .accounts
+            .iter()
+            .map(|a| {
+                (
+                    a.name.to_lowercase(),
+                    Arc::new(Mutex::new(ImapClient::new(a.clone()))),
+                )
+            })
+            .collect();
+        let server = ImapMcpServer::new(config, clients);
+        let err = draft_email(
+            &server,
+            DraftEmailRequest {
+                account: None,
+                to: Some(vec!["a@example.com".into()]),
+                subject: Some("s".into()),
+                body: "b".into(),
+                cc: None,
+                bcc: None,
+                attachments: None,
+                replaces_uid: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.contains(
+                "Several accounts are configured: pass `account`, the account to write from. \
+                 Available: Privat, Arbeit"
+            ),
+            "{err}"
+        );
     }
 
     /// An account on a closed port: a check that ran after the first IMAP

@@ -110,9 +110,11 @@ def examples(uid, documents):
         # What failures look like. Otomo puts "Error of the tool: " in front.
         ("get_email", {"folder": "INBOX", "uid": 999}, "Fehler: unbekannte UID"),
         ("list_emails", {"folder": "Archiv"}, "Fehler: Ordnername, den es nicht gibt"),
-        # Names as people say them resolve to the wire name (since the folder
-        # resolution): a role word and the readable form of an encoded name.
-        ("list_emails", {"folder": "Papierkorb", "limit": 3}, "Rollenwort statt Ordnername, aufgelöst"),
+        # Names as models pass them resolve to the wire name: the role as
+        # list_folders shows it and the readable form of an encoded name. A
+        # role word in German is no form the schema names (rules of 10.12.).
+        ("list_emails", {"folder": "trash", "limit": 3}, "Rolle statt Ordnername, aufgelöst"),
+        ("list_emails", {"folder": "Papierkorb", "limit": 3}, "Fehler: Rollenwort, Ordnerliste mit Rollen"),
         ("list_emails", {"folder": "Gelöschte Elemente", "limit": 3},
          "lesbarer Name statt modified UTF-7, aufgelöst"),
         ("move_email", {"folder": "INBOX", "uids": [uid["mama-sonntag"]], "target_folder": "INBOX"},

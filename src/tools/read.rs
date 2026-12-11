@@ -18,7 +18,7 @@ use crate::imap_client::{
 
 use serde_json::{Map, Value, json};
 
-use super::across::{self, Answer};
+use super::across::{self, Answer, Asked};
 use super::{ImapMcpServer, ToolResult, error_json};
 
 /// Travels with every payload that carries a full message body. The server
@@ -85,7 +85,9 @@ pub struct ListFoldersRequest {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct ListEmailsRequest {
-    #[schemars(description = "Folder name (e.g. \"INBOX\")")]
+    #[schemars(
+        description = "The folder: INBOX, a name from list_folders, or drafts, sent or trash."
+    )]
     pub folder: String,
     #[schemars(description = "Only show unread emails (default: false)")]
     pub unread_only: Option<bool>,
@@ -152,16 +154,18 @@ pub struct SearchEmailsRequest {
     #[schemars(description = "Words of the subject, case-insensitive.")]
     pub subject: Option<String>,
     #[schemars(
-        description = "Emails from this day on: YYYY-MM-DD, or YYYY-MM-DDTHH:MM from that time on."
+        description = "Emails from this day on: YYYY-MM-DD, or YYYY-MM-DDTHH:MM[:SS] from that time on, local time unless followed by Z or ±HH:MM."
     )]
     pub since: Option<String>,
     #[schemars(
-        description = "Emails before this day: YYYY-MM-DD, or YYYY-MM-DDTHH:MM before that time."
+        description = "Emails before this day: YYYY-MM-DD, or YYYY-MM-DDTHH:MM[:SS] before that time, local time unless followed by Z or ±HH:MM."
     )]
     pub before: Option<String>,
     #[schemars(description = "false for unread emails only, true for read ones only.")]
     pub is_read: Option<bool>,
-    #[schemars(description = "Only this folder; leave it out to search every folder.")]
+    #[schemars(
+        description = "Only this folder (INBOX, a name from list_folders, or drafts, sent or trash); leave it out to search every folder."
+    )]
     pub folder: Option<String>,
     #[schemars(description = "Part of a recipient's name or address.")]
     pub to: Option<String>,
@@ -200,15 +204,11 @@ pub struct SearchEmailsRequest {
     /// The handle that outlives the UID: Outlook saves every draft it
     /// opens anew, under a new UID and the same Message-ID.
     #[schemars(
-        description = "An email's message_id, as rows show it: finds the email again, also a draft that the mail program saved under a new uid."
+        description = "An email's message_id as rows show it, with or without the angle brackets: finds the email again, also a draft that the mail program saved under a new uid."
     )]
     pub message_id: Option<String>,
     #[schemars(description = "The account to search; leave it out to search all accounts.")]
     pub account: Option<String>,
-    /// `is_read: false` in the spelling of `list_emails`. Left out of the
-    /// served schema (see `surface.rs`), still accepted.
-    #[schemars(description = "true: unread emails only, as is_read: false.")]
-    pub unread_only: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -275,7 +275,7 @@ pub async fn list_folders(server: &ImapMcpServer, req: ListFoldersRequest) -> To
         let Some((_, folders)) = done.into_iter().next() else {
             return Err(answers
                 .failure()
-                .unwrap_or_else(|| answers.nothing_read("")));
+                .unwrap_or_else(|| answers.nothing_read(Asked::Folders)));
         };
         let total = folders.len();
         let folders = filter_folders(folders, prefix, unread_only);
@@ -286,7 +286,7 @@ pub async fn list_folders(server: &ImapMcpServer, req: ListFoldersRequest) -> To
         return to_text(&payload);
     }
     if done.is_empty() {
-        return Err(answers.nothing_read(""));
+        return Err(answers.nothing_read(Asked::Folders));
     }
     let (mut total, mut returned) = (0, 0);
     let mut per_account = Vec::new();
@@ -388,6 +388,16 @@ fn summary_rows(emails: &[EmailSummary], compact: bool) -> serde_json::Value {
     }
 }
 
+/// The page size a listing asks for: `limit` up to 500, 20 where it is left
+/// out. A `limit` of 0 asks for no rows and is refused: raised to 1, it
+/// answered with a row nobody had asked for.
+fn page_limit(limit: Option<u32>) -> Result<u32, String> {
+    match limit {
+        Some(0) => Err("limit 0 lists nothing: pass 1 to 500, or leave it out for 20.".into()),
+        limit => Ok(limit.unwrap_or(20).min(500)),
+    }
+}
+
 pub async fn list_emails(server: &ImapMcpServer, req: ListEmailsRequest) -> ToolResult {
     let targets = server
         .read_targets(req.account.as_deref())
@@ -395,7 +405,7 @@ pub async fn list_emails(server: &ImapMcpServer, req: ListEmailsRequest) -> Tool
     let group_by_thread = req.group_by_thread.unwrap_or(false);
     // Clamp to a hard ceiling so a prompt-injected limit can't ask for 100k
     // emails and OOM the host. Users needing more should paginate via offset.
-    let limit = req.limit.unwrap_or(20).clamp(1, 500);
+    let limit = page_limit(req.limit).map_err(|e| error_json(&e))?;
     let unread_only = req.unread_only.unwrap_or(false);
     let page = Page {
         limit,
@@ -455,7 +465,7 @@ pub async fn list_emails(server: &ImapMcpServer, req: ListEmailsRequest) -> Tool
         let Some((account, mut listing)) = done.pop() else {
             return Err(answers
                 .failure()
-                .unwrap_or_else(|| answers.nothing_read(folder)));
+                .unwrap_or_else(|| answers.nothing_read(Asked::List(folder))));
         };
         if server.several_accounts() {
             name_rows(&mut listing.emails, &account);
@@ -463,7 +473,7 @@ pub async fn list_emails(server: &ImapMcpServer, req: ListEmailsRequest) -> Tool
         return one_listing(&account, listing, &page);
     }
     if done.is_empty() {
-        return Err(answers.nothing_read(folder));
+        return Err(answers.nothing_read(Asked::List(folder)));
     }
     merged_listing(done, &answers, &page)
 }
@@ -752,7 +762,12 @@ pub async fn get_thread(server: &ImapMcpServer, req: GetThreadRequest) -> ToolRe
     let strict = req.strict.unwrap_or(true);
     let include_body = req.include_body.unwrap_or(true);
     let include_html = req.include_html.unwrap_or(false);
-    let max_messages = req.max_messages.unwrap_or(50).clamp(1, 200) as usize;
+    if req.max_messages == Some(0) {
+        return Err(error_json(
+            "max_messages 0 keeps nothing: pass 1 to 200, or leave it out for 50.",
+        ));
+    }
+    let max_messages = req.max_messages.unwrap_or(50).min(200) as usize;
     let mut client = client_arc.lock().await;
     let folder = super::folder_for(&mut client, &req.folder).await?;
     match client.get_thread(&folder, req.uid, strict).await {
@@ -943,6 +958,35 @@ struct TimeBound {
     unix: Option<i64>,
 }
 
+/// Whether `raw` is shaped `YYYY-MM-DD`: digits but for the two dashes.
+fn is_day_shape(raw: &str) -> bool {
+    raw.len() == 10
+        && raw.bytes().enumerate().all(|(i, b)| match i {
+            4 | 7 => b == b'-',
+            _ => b.is_ascii_digit(),
+        })
+}
+
+/// Whether `raw` is shaped `HH:MM` or `HH:MM:SS`.
+fn is_time_shape(raw: &str) -> bool {
+    matches!(raw.len(), 5 | 8)
+        && raw.bytes().enumerate().all(|(i, b)| match i {
+            2 | 5 => b == b':',
+            _ => b.is_ascii_digit(),
+        })
+}
+
+/// Whether `raw` is an offset as the schema names it: `Z` or `±HH:MM`.
+fn is_offset_shape(raw: &str) -> bool {
+    raw == "Z"
+        || (raw.len() == 6
+            && raw.bytes().enumerate().all(|(i, b)| match i {
+                0 => b == b'+' || b == b'-',
+                3 => b == b':',
+                _ => b.is_ascii_digit(),
+            }))
+}
+
 /// Parse a `since`/`before` value: plain `YYYY-MM-DD` (day-granular, as
 /// before) or with a time of day — `YYYY-MM-DDTHH:MM[:SS]`, optionally
 /// suffixed `Z` or `±HH:MM`. A zoneless time means the machine's local
@@ -960,20 +1004,25 @@ fn parse_time_bound(
     widen_earlier: bool,
     tz: &jiff::tz::TimeZone,
 ) -> Result<TimeBound, String> {
-    // The historic day-only form stays byte-compatible.
+    let err = |what: &str| {
+        format!(
+            "Invalid date \"{raw}\": {what}. Use YYYY-MM-DD, or \
+             YYYY-MM-DDTHH:MM[:SS] (local time), optionally with Z or ±HH:MM"
+        )
+    };
+
+    // Only the shapes the schema names: a month, day, hour or second
+    // without its leading zero was taken as well (rules of 10.12.2026: no
+    // form the schema does not name).
     if raw.len() <= 10 {
+        if !is_day_shape(raw) {
+            return Err(err("not the shape YYYY-MM-DD"));
+        }
         return Ok(TimeBound {
             imap_date: iso_to_imap_date(raw).map_err(|e| e.to_string())?,
             unix: None,
         });
     }
-
-    let err = |what: &str| {
-        format!(
-            "Invalid date-time \"{raw}\": {what}. Use YYYY-MM-DD, or \
-             YYYY-MM-DDTHH:MM[:SS] (local time), optionally with Z or ±HH:MM"
-        )
-    };
 
     // Split an explicit offset off the stem; `Z` means +00:00. A `-` only
     // counts as an offset after the date part (byte 10 on). `get` instead of
@@ -982,11 +1031,20 @@ fn parse_time_bound(
     let Some(tail) = raw.get(10..) else {
         return Err(err("unparseable date or time part"));
     };
-    let (stem, offset) = match tail.find(['Z', '+', '-']).map(|i| i + 10) {
-        Some(i) if raw.as_bytes()[i] == b'Z' => (&raw[..i], Some("+00:00".to_string())),
-        Some(i) => (&raw[..i], Some(raw[i..].to_string())),
-        None => (raw, None),
-    };
+    let (stem, given_offset) = tail
+        .find(['Z', '+', '-'])
+        .map_or((raw, None), |i| (&raw[..i + 10], Some(&raw[i + 10..])));
+    let shaped = stem.get(..10).is_some_and(is_day_shape)
+        && stem.as_bytes().get(10) == Some(&b'T')
+        && stem.get(11..).is_some_and(is_time_shape)
+        && given_offset.is_none_or(is_offset_shape);
+    if !shaped {
+        return Err(err(
+            "not the shape YYYY-MM-DDTHH:MM or YYYY-MM-DDTHH:MM:SS, with Z or ±HH:MM after it \
+             if any",
+        ));
+    }
+    let offset = given_offset.map(|o| if o == "Z" { "+00:00" } else { o });
     // Seconds are optional in the input, mandatory for strptime.
     let stem = if stem.len() == 16 {
         format!("{stem}:00")
@@ -1183,9 +1241,8 @@ fn push_search_term(
 /// Outlook 365's broken `CHARSET UTF-8` SEARCH.
 ///
 /// Returns `Err` for user-facing validation failures: a bad date, no
-/// criterion, `is_read` contradicting `unread_only`, or only criteria matched
-/// client-side (`has_attachments`, non-ASCII terms on a non-Unicode server)
-/// without one the server can take.
+/// criterion, or only criteria matched client-side (`has_attachments`,
+/// non-ASCII terms on a non-Unicode server) without one the server can take.
 #[allow(clippy::too_many_lines)]
 fn build_search_criteria(
     req: &SearchEmailsRequest,
@@ -1297,12 +1354,13 @@ fn build_search_criteria(
             );
         }
     }
-    if let Some(criterion) = req
-        .message_id
-        .as_deref()
-        .and_then(crate::imap_client::message_id_criterion)
-    {
-        parts.push(criterion);
+    if let Some(id) = req.message_id.as_deref() {
+        if let Some(refusal) = escaped_message_id(id) {
+            return Err(refusal);
+        }
+        if let Some(criterion) = crate::imap_client::message_id_criterion(id) {
+            parts.push(criterion);
+        }
     }
     let tz = jiff::tz::TimeZone::system();
     // Where the date criteria stand in `parts`, and their keyword in a sent
@@ -1322,19 +1380,7 @@ fn build_search_criteria(
         parts.push(format!("BEFORE {}", bound.imap_date));
         filter.post.internal_before_unix = bound.unix;
     }
-    // `unread_only` is list_emails' name for the same thing — accepted here
-    // as an alias, so switching between the two tools needs no re-phrasing.
-    let is_read = match (req.is_read, req.unread_only) {
-        (Some(r), Some(u)) if r == u => {
-            return Err(format!(
-                "is_read: {r} and unread_only: {u} contradict each other — pass only one"
-            ));
-        }
-        (Some(r), _) => Some(r),
-        (None, Some(u)) => Some(!u),
-        (None, None) => None,
-    };
-    if let Some(is_read) = is_read {
+    if let Some(is_read) = req.is_read {
         parts.push(if is_read { "SEEN" } else { "UNSEEN" }.to_string());
     }
     if let Some(is_flagged) = req.is_flagged {
@@ -1420,7 +1466,7 @@ pub async fn search_emails(server: &ImapMcpServer, req: SearchEmailsRequest) -> 
     // Clamp to a hard ceiling so a prompt-injected limit can't ask for 100k
     // emails and OOM the host. Larger result sets are reached via `offset`.
     let limit_capped = req.limit.is_some_and(|l| l > 500);
-    let limit = req.limit.unwrap_or(20).clamp(1, 500);
+    let limit = page_limit(req.limit).map_err(|e| error_json(&e))?;
     let offset = req.offset.unwrap_or(0);
     let group_by_thread = req.group_by_thread.unwrap_or(false);
     let folder = super::named(req.folder.as_deref());
@@ -1472,9 +1518,9 @@ pub async fn search_emails(server: &ImapMcpServer, req: SearchEmailsRequest) -> 
         return Err(if single {
             answers
                 .failure()
-                .unwrap_or_else(|| answers.nothing_read(folder))
+                .unwrap_or_else(|| answers.nothing_read(Asked::Search(folder)))
         } else {
-            answers.nothing_read(folder)
+            answers.nothing_read(Asked::Search(folder))
         });
     }
     let tag = server.several_accounts();
@@ -1649,6 +1695,36 @@ impl Search<'_> {
     }
 }
 
+/// The refusal of a `message_id` whose angle brackets come as the HTML
+/// escapes `&lt;` and `&gt;`, with the form rows show. Taking them for `<`
+/// and `>` was a form the schema did not name (rules of 10.12.2026); a
+/// model once wrote one that way and found nothing.
+fn escaped_message_id(id: &str) -> Option<String> {
+    let given = id.trim();
+    let mut bare = given;
+    let head = bare
+        .get(..4)
+        .is_some_and(|h| h.eq_ignore_ascii_case("&lt;"));
+    if head {
+        bare = &bare[4..];
+    }
+    let tail = bare
+        .len()
+        .checked_sub(4)
+        .and_then(|at| bare.get(at..))
+        .is_some_and(|t| t.eq_ignore_ascii_case("&gt;"));
+    if tail {
+        bare = &bare[..bare.len() - 4];
+    }
+    (head || tail).then(|| {
+        format!(
+            "message_id \"{given}\" has its angle brackets as HTML escapes: pass it as rows show \
+             it, <{}>.",
+            bare.trim().trim_matches(['<', '>'])
+        )
+    })
+}
+
 /// Whether the request looks for one email: a `message_id` that leaves an
 /// id to search for (see [`Search::first_hit`]).
 fn looks_for_one_email(req: &SearchEmailsRequest) -> bool {
@@ -1678,24 +1754,43 @@ fn searches_words(req: &SearchEmailsRequest) -> bool {
 }
 
 /// The help after a search for words found nothing: where a search word is
-/// an account, the way to search that account first.
+/// the name of an account, how to search that account first.
 fn search_hint(
     server: &ImapMcpServer,
     req: &SearchEmailsRequest,
     folder_given: bool,
     newest: bool,
 ) -> String {
-    let hint = empty_search_hint(folder_given, newest);
+    let hint = empty_search_hint(folder_given, newest, names_sender(req));
     // A search that already names that account needs no pointer to it.
     let given = super::named(req.account.as_deref()).map(str::to_lowercase);
     match account_named(req, &server.config.accounts).filter(|(_, account)| {
         server.several_accounts() && given.as_deref() != Some(account.to_lowercase().as_str())
     }) {
-        Some((word, account)) => {
-            format!("\"{word}\" is an account: to search it, pass account \"{account}\". {hint}")
-        }
+        Some((word, account)) => format!("{}{hint}", account_word_hint(word, account)),
         None => hint,
     }
+}
+
+/// The pointer for a search word that is the name of an account. It says
+/// what is so, not what the caller meant: "Office" or "Arbeit" may be the
+/// words the user looks for. Told "is an account: to search it, pass
+/// account", a model could search the account without the word and offer
+/// emails that do not contain it.
+fn account_word_hint(word: &str, account: &str) -> String {
+    format!(
+        "\"{word}\" is the name of an account; search terms match the emails, not the account \
+         they are in. To search only that account, pass account \"{account}\". "
+    )
+}
+
+/// Whether a search names a sender, the one case the pointer from `from` to
+/// `text` is about.
+fn names_sender(req: &SearchEmailsRequest) -> bool {
+    req.from.as_deref().is_some_and(|s| !s.trim().is_empty())
+        || [&req.from_any, &req.from_all]
+            .iter()
+            .any(|v| v.as_ref().is_some_and(|list| !list.is_empty()))
 }
 
 /// A search word that is the name of an account, with that account's name:
@@ -1729,11 +1824,14 @@ fn account_named<'a>(
 }
 
 /// What to try after a search for words found nothing.
-fn empty_search_hint(folder_given: bool, newest: bool) -> String {
-    let mut hint = String::from(
-        "No match. Terms match as parts of words, any case: try one distinctive word, or `text` \
-         instead of `from` (`from` only sees the sender's name and address)",
-    );
+fn empty_search_hint(folder_given: bool, newest: bool, sender_given: bool) -> String {
+    let mut hint =
+        String::from("No match. Terms match as parts of words, any case: try one distinctive word");
+    if sender_given {
+        hint.push_str(
+            ", or `text` instead of `from` (`from` only sees the sender's name and address)",
+        );
+    }
     if folder_given {
         hint.push_str(", or leave out `folder` to search every folder");
     }
@@ -2293,7 +2391,9 @@ pub async fn download_attachment(
 
 /// Pick one attachment by `index` or by (sanitized) `filename`.
 ///
-/// `index` wins when both are given — it is the unambiguous handle.
+/// Given both, they have to name the same attachment: taking the index
+/// over a filename that names another one saved a file the caller did not
+/// ask for, without a word.
 /// Filename matches can legitimately be ambiguous: nameless parts all
 /// render as the `"attachment"` placeholder, and senders do attach two
 /// files with the same name. Picking the first silently (the previous
@@ -2313,8 +2413,15 @@ fn resolve_attachment_selection(
             .join(", ")
     };
     if let Some(i) = index {
-        if i < names.len() {
-            return Ok(i);
+        if let Some(name) = names.get(i) {
+            return match filename {
+                Some(filename) if filename != name.as_str() => Err(format!(
+                    "index {i} is \"{name}\", filename is \"{filename}\": pass one of them. \
+                     Attachments: {}",
+                    listing()
+                )),
+                _ => Ok(i),
+            };
         }
         return Err(format!(
             "Attachment index {i} is out of range — the message has {} attachment(s): {}",
@@ -2350,7 +2457,7 @@ pub async fn list_drafts(server: &ImapMcpServer, req: ListDraftsRequest) -> Tool
     // Clamp to a hard ceiling so a prompt-injected limit can't ask for 100k
     // emails and OOM the host. Users needing more should paginate via offset.
     let limit_capped = req.limit.is_some_and(|l| l > 500);
-    let limit = req.limit.unwrap_or(20).clamp(1, 500);
+    let limit = page_limit(req.limit).map_err(|e| error_json(&e))?;
     let offset = req.offset.unwrap_or(0);
     let compact = req.compact.unwrap_or(false);
     if offset > 0 && targets.len() > 1 {
@@ -2376,12 +2483,9 @@ pub async fn list_drafts(server: &ImapMcpServer, req: ListDraftsRequest) -> Tool
     let mut payload = Map::new();
     if let [(account, _)] = targets.as_slice() {
         let Some((_, (folder, mut emails, total))) = done.into_iter().next() else {
-            return Err(answers.failure().unwrap_or_else(|| {
-                error_json(
-                    "No Drafts folder found on server. Create one manually via your webmail \
-                     client.",
-                )
-            }));
+            return Err(answers
+                .failure()
+                .unwrap_or_else(|| answers.nothing_read(Asked::Drafts)));
         };
         if tag {
             name_rows(&mut emails, &account.name);
@@ -2403,7 +2507,7 @@ pub async fn list_drafts(server: &ImapMcpServer, req: ListDraftsRequest) -> Tool
         return to_text(&payload);
     }
     if done.is_empty() {
-        return Err(answers.nothing_read("Drafts"));
+        return Err(answers.nothing_read(Asked::Drafts));
     }
     let mut total: u64 = 0;
     let mut more = false;
@@ -2701,7 +2805,7 @@ mod tests {
             limit_capped: false,
             group_by_thread: false,
             compact: true,
-            hint: Some(empty_search_hint(true, true)),
+            hint: Some(empty_search_hint(true, true, true)),
             newest: Some(vec![
                 serde_json::json!({"uid": 4, "from": "Selin Kaya <s.kaya@steuer.example>"}),
             ]),
@@ -2728,7 +2832,7 @@ mod tests {
         assert!(v.get("hint").is_none() && v.get("newest").is_none(), "{v}");
 
         // Without the newest rows the hint points at list_emails instead.
-        let hint = empty_search_hint(false, false);
+        let hint = empty_search_hint(false, false, false);
         assert!(hint.contains("list_emails on INBOX"), "{hint}");
         assert!(!hint.contains("folder`"), "{hint}");
     }
@@ -2778,7 +2882,6 @@ mod tests {
             since: None,
             before: None,
             is_read: None,
-            unread_only: None,
             group_by_thread: None,
             is_flagged: None,
             is_answered: None,
@@ -2791,6 +2894,137 @@ mod tests {
 
     fn build(req: &SearchEmailsRequest, unicode: bool) -> (String, ClientFilter) {
         build_search_criteria(req, unicode).unwrap()
+    }
+
+    /// Accounts on a closed port: whatever is checked before the first
+    /// IMAP command answers, the rest fails to connect.
+    fn offline_server(names: &[&str]) -> ImapMcpServer {
+        use std::fmt::Write as _;
+        let mut toml = String::new();
+        for name in names {
+            let _ = write!(
+                toml,
+                "[[accounts]]\nname = \"{name}\"\nhost = \"127.0.0.1\"\nport = 1\n\
+                 username = \"{name}@h\"\nauth_method = \"password\"\npassword = \"p\"\n"
+            );
+        }
+        let config: crate::config::ServerConfig = toml::from_str(&toml).expect("test config");
+        let clients = config
+            .accounts
+            .iter()
+            .map(|a| {
+                (
+                    a.name.to_lowercase(),
+                    std::sync::Arc::new(tokio::sync::Mutex::new(
+                        crate::imap_client::ImapClient::new(a.clone()),
+                    )),
+                )
+            })
+            .collect();
+        ImapMcpServer::new(config, clients)
+    }
+
+    /// A search word that is also the name of an account: the hint says
+    /// what is so (terms match the emails, not their account) and how to
+    /// search only that account. It does not say the word meant the
+    /// account: "Office" or "Arbeit" are words people search for, and a
+    /// search for the account alone then lists emails that do not contain
+    /// them (rules of 10.12.2026: a hint never leads down a wrong path).
+    #[test]
+    fn the_account_hint_says_what_is_so_not_what_was_meant() {
+        let server = offline_server(&["Privat", "Arbeit"]);
+        let req = SearchEmailsRequest {
+            text: Some("arbeit".into()),
+            ..empty_req()
+        };
+        let hint = search_hint(&server, &req, false, false);
+        assert!(
+            hint.starts_with(
+                "\"arbeit\" is the name of an account; search terms match the emails, not the \
+                 account they are in. To search only that account, pass account \"Arbeit\". "
+            ),
+            "{hint}"
+        );
+        assert!(!hint.contains("is an account:"), "{hint}");
+    }
+
+    /// The pointer from `from` to `text` belongs to a search with a sender
+    /// term; without one it advised a change to a term that was not there.
+    #[test]
+    fn the_empty_search_hint_points_away_from_from_only_where_it_was_used() {
+        let server = offline_server(&["Privat"]);
+        let words = SearchEmailsRequest {
+            text: Some("Rechnung".into()),
+            ..empty_req()
+        };
+        let hint = search_hint(&server, &words, false, false);
+        assert!(!hint.contains("instead of `from`"), "{hint}");
+        for sender in [
+            SearchEmailsRequest {
+                from: Some("Müller".into()),
+                ..empty_req()
+            },
+            SearchEmailsRequest {
+                from_any: Some(vec!["Müller".into()]),
+                ..empty_req()
+            },
+            SearchEmailsRequest {
+                from_all: Some(vec!["Müller".into()]),
+                ..empty_req()
+            },
+        ] {
+            let hint = search_hint(&server, &sender, false, false);
+            assert!(hint.contains("or `text` instead of `from`"), "{hint}");
+        }
+    }
+
+    /// A limit of 0 asks for no rows; it was raised to 1 without a word.
+    /// It is refused before any IMAP traffic, like other input errors, and
+    /// so is a `max_messages` of 0 for a conversation.
+    #[tokio::test]
+    async fn a_limit_of_zero_is_refused_before_any_imap_traffic() {
+        let server = offline_server(&["Privat"]);
+        let listing = ListEmailsRequest {
+            folder: "INBOX".into(),
+            unread_only: None,
+            limit: Some(0),
+            offset: None,
+            group_by_thread: None,
+            compact: None,
+            account: None,
+        };
+        let refused = "limit 0 lists nothing: pass 1 to 500, or leave it out for 20.";
+        let err = list_emails(&server, listing).await.unwrap_err();
+        assert!(err.contains(refused), "{err}");
+        let search = SearchEmailsRequest {
+            text: Some("Rechnung".into()),
+            limit: Some(0),
+            ..empty_req()
+        };
+        let err = search_emails(&server, search).await.unwrap_err();
+        assert!(err.contains(refused), "{err}");
+        let drafts = ListDraftsRequest {
+            limit: Some(0),
+            offset: None,
+            compact: None,
+            account: None,
+        };
+        let err = list_drafts(&server, drafts).await.unwrap_err();
+        assert!(err.contains(refused), "{err}");
+        let thread = GetThreadRequest {
+            account: None,
+            folder: "INBOX".into(),
+            uid: 1,
+            include_body: None,
+            strict: None,
+            include_html: None,
+            max_messages: Some(0),
+        };
+        let err = get_thread(&server, thread).await.unwrap_err();
+        assert!(
+            err.contains("max_messages 0 keeps nothing: pass 1 to 200, or leave it out for 50."),
+            "{err}"
+        );
     }
 
     /// In a sent folder `since` and `before` mean when an email was sent:
@@ -2836,18 +3070,11 @@ mod tests {
     }
 
     /// A draft is found by its Message-ID, given with or without the angle
-    /// brackets a row shows, also as HTML escapes, which a model once wrote
-    /// and then found nothing; one with nothing in it is no criterion, since
+    /// brackets a row shows; one with nothing in it is no criterion, since
     /// an empty HEADER search would match every message.
     #[test]
     fn a_message_id_searches_the_header() {
-        for given in [
-            "<d1@example.com>",
-            "d1@example.com",
-            " <d1@example.com> ",
-            "&lt;d1@example.com&gt;",
-            "&LT;d1@example.com&GT; ",
-        ] {
+        for given in ["<d1@example.com>", "d1@example.com", " <d1@example.com> "] {
             let (criteria, _) = build(
                 &SearchEmailsRequest {
                     message_id: Some(given.into()),
@@ -2870,7 +3097,7 @@ mod tests {
             criteria,
             "CHARSET UTF-8 HEADER Message-ID {12+}\r\na@müller.de"
         );
-        for nothing in ["", "<>", " < > ", "&lt;&gt;", "&lt;"] {
+        for nothing in ["", "<>", " < > "] {
             let err = build_search_criteria(
                 &SearchEmailsRequest {
                     message_id: Some(nothing.into()),
@@ -2897,8 +3124,7 @@ mod tests {
             ..empty_req()
         };
         assert!(looks_for_one_email(&with(Some("<d1@example.com>"))));
-        assert!(looks_for_one_email(&with(Some("&lt;d1@example.com&gt;"))));
-        for nothing in [None, Some(""), Some("<>"), Some("&lt;&gt;")] {
+        for nothing in [None, Some(""), Some("<>")] {
             assert!(!looks_for_one_email(&with(nothing)), "{nothing:?}");
         }
     }
@@ -3330,6 +3556,60 @@ mod tests {
         assert_eq!(b.imap_date, "9-Dec-2026");
     }
 
+    /// A date in a shape the schema does not name is refused, a month or a
+    /// day without its leading zero among them: taken, it was a form named
+    /// nowhere (rules of 10.12.2026). The shapes it names all pass.
+    #[test]
+    fn time_bounds_take_only_the_shapes_the_schema_names() {
+        for bad in [
+            "2026-1-5",
+            "2026-01-5",
+            "2026-1-05T10:00",
+            "2026-1-05T10:00:00",
+            "2026-01-05T10:00:0",
+            "2026-01-05T1:00",
+            "2026-01-05T10:00+0100",
+        ] {
+            let err = parse_time_bound(bad, true, &cest()).unwrap_err();
+            assert!(err.contains(bad) && err.contains("YYYY-MM-DD"), "{err}");
+        }
+        for good in [
+            "2026-01-05",
+            "2026-01-05T10:00",
+            "2026-01-05T10:00:30",
+            "2026-01-05T10:00Z",
+            "2026-01-05T10:00:30+01:00",
+            "2026-01-05T10:00-05:00",
+        ] {
+            assert!(parse_time_bound(good, true, &cest()).is_ok(), "{good}");
+        }
+    }
+
+    /// A `message_id` with its angle brackets as HTML escapes is refused with
+    /// the form rows show: taking `&lt;` for `<` was a form the schema did
+    /// not name (rules of 10.12.2026).
+    #[test]
+    fn a_message_id_with_html_escapes_is_refused() {
+        for given in [
+            "&lt;d1@example.com&gt;",
+            "&LT;d1@example.com&GT; ",
+            "&lt;d1@example.com",
+        ] {
+            let err = build_search_criteria(
+                &SearchEmailsRequest {
+                    message_id: Some(given.into()),
+                    ..empty_req()
+                },
+                false,
+            )
+            .unwrap_err();
+            assert!(
+                err.contains("HTML escapes") && err.contains("<d1@example.com>"),
+                "{given}: {err}"
+            );
+        }
+    }
+
     #[test]
     fn time_bound_rejects_garbage_with_format_help() {
         for bad in [
@@ -3351,31 +3631,6 @@ mod tests {
         assert!(parse_time_bound("15.08.2026", true, &cest()).is_err());
     }
 
-    #[test]
-    fn unread_only_alias_maps_and_conflicts_loudly() {
-        let mut req = empty_req();
-        req.unread_only = Some(true);
-        let (criteria, _) = build(&req, true);
-        assert_eq!(criteria, "UNSEEN");
-
-        // Exact: "UNSEEN" contains "SEEN" as well.
-        let mut req = empty_req();
-        req.unread_only = Some(false);
-        let (criteria, _) = build(&req, true);
-        assert_eq!(criteria, "SEEN");
-
-        // Contradiction is refused, agreement is accepted.
-        let mut req = empty_req();
-        req.is_read = Some(true);
-        req.unread_only = Some(true);
-        assert!(build_search_criteria(&req, true).is_err());
-        let mut req = empty_req();
-        req.is_read = Some(false);
-        req.unread_only = Some(true);
-        let (criteria, _) = build(&req, true);
-        assert!(criteria.contains("UNSEEN"));
-    }
-
     // ===== attachment selection =====
 
     fn names(v: &[&str]) -> Vec<String> {
@@ -3386,14 +3641,33 @@ mod tests {
     fn attachment_selection_by_index_and_by_unique_name() {
         let n = names(&["report.pdf", "attachment", "attachment"]);
         assert_eq!(resolve_attachment_selection(&n, Some(2), None), Ok(2));
-        // Index wins over filename when both are present.
-        assert_eq!(
-            resolve_attachment_selection(&n, Some(0), Some("attachment")),
-            Ok(0)
-        );
         assert_eq!(
             resolve_attachment_selection(&n, None, Some("report.pdf")),
             Ok(0)
+        );
+    }
+
+    /// `index` and `filename` that name different attachments contradict
+    /// each other: taking the index silently saved a file the caller did
+    /// not name. Where both name the same one, it is taken.
+    #[test]
+    fn attachment_selection_refuses_an_index_and_a_filename_that_disagree() {
+        let n = names(&["report.pdf", "attachment", "attachment"]);
+        let err = resolve_attachment_selection(&n, Some(0), Some("attachment")).unwrap_err();
+        assert!(
+            err.starts_with(
+                "index 0 is \"report.pdf\", filename is \"attachment\": pass one of them. \
+                 Attachments: index 0: \"report.pdf\""
+            ),
+            "{err}"
+        );
+        assert_eq!(
+            resolve_attachment_selection(&n, Some(0), Some("report.pdf")),
+            Ok(0)
+        );
+        assert_eq!(
+            resolve_attachment_selection(&n, Some(2), Some("attachment")),
+            Ok(2)
         );
     }
 

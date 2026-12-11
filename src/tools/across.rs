@@ -30,6 +30,21 @@ pub enum Answer<T> {
     Failed(String),
 }
 
+/// What a read that found nothing asked the accounts for, so that its error
+/// says what they lack and how to go on, in the terms of the tool.
+#[derive(Debug, Clone, Copy)]
+pub enum Asked<'a> {
+    /// The folder the caller named, to list it (`list_emails`).
+    List(&'a str),
+    /// The folder the caller named, to search it (`search_emails`).
+    Search(&'a str),
+    /// Each account's drafts folder, which the server looks for itself
+    /// (`list_drafts`).
+    Drafts,
+    /// The accounts' folders (`list_folders`).
+    Folders,
+}
+
 /// The answers of all accounts, in the order of the configuration.
 pub struct Answers<T> {
     /// The accounts that answered, with their name.
@@ -108,23 +123,61 @@ impl<T> Answers<T> {
     }
 
     /// The error when no account answered: what failed where, and for a
-    /// folder no account has, the folders each one has. `folder` names what
-    /// the call asked for, as the accounts were asked for it. `retryable`
-    /// when one of the failures is.
-    pub fn nothing_read(&self, folder: &str) -> String {
+    /// folder no account has, the folders each one has. `asked` says what
+    /// the call asked the accounts for. `retryable` when one of the failures
+    /// is.
+    pub fn nothing_read(&self, asked: Asked<'_>) -> String {
         // "Was gibt es Neues bei der Arbeit?" made Gemma pass the account
-        // as the folder; the way to what it meant goes first.
-        let wanted = folder.trim().to_lowercase();
-        let hint = self
-            .missing
-            .iter()
-            .find(|(account, _)| account.to_lowercase() == wanted)
-            .map(|(account, _)| {
-                format!(
-                    "\"{folder}\" is an account: to read its inbox, pass account \"{account}\" \
-                     and folder \"INBOX\". "
-                )
-            });
+        // as the folder; the way to what it meant goes first, in the terms
+        // of the tool. To search an account is to leave out folder: told to
+        // pass INBOX, a search looked in the inbox alone.
+        let hint = match asked {
+            Asked::List(folder) | Asked::Search(folder) => {
+                let wanted = folder.trim().to_lowercase();
+                self.missing
+                    .iter()
+                    .find(|(account, _)| account.to_lowercase() == wanted)
+                    .and_then(|(account, names)| match asked {
+                        Asked::Search(_) => Some(format!(
+                            "\"{folder}\" is an account: to search it, pass account \
+                             \"{account}\" and leave out folder. "
+                        )),
+                        // The inbox only where the account lists it: left
+                        // out of `allowed_folders`, INBOX is refused.
+                        _ => names
+                            .iter()
+                            .any(|name| name.eq_ignore_ascii_case("INBOX"))
+                            .then(|| {
+                                format!(
+                                    "\"{folder}\" is an account: to read its inbox, pass account \
+                                     \"{account}\" and folder \"INBOX\". "
+                                )
+                            }),
+                    })
+            }
+            // The server chose the folder: the caller passed none that an
+            // account could be named like.
+            Asked::Drafts | Asked::Folders => None,
+        };
+        // What the accounts lack, said of all of them and of one.
+        let (none_has, one_lacks) = match asked {
+            Asked::List(folder) | Asked::Search(folder) => (
+                format!("No account has the folder \"{folder}\"."),
+                format!("has no folder \"{folder}\""),
+            ),
+            // Found by name only (see `detect_drafts_folder`): an account
+            // may have one under a name the server does not know.
+            Asked::Drafts => (
+                "No account has a drafts folder the server knows by name (such as Drafts or \
+                 Entwürfe)."
+                    .to_string(),
+                "has no drafts folder the server knows by name".to_string(),
+            ),
+            Asked::Folders => (
+                "No account listed its folders.".to_string(),
+                "listed no folders".to_string(),
+            ),
+        };
         let mut parts: Vec<String> = Vec::new();
         let mut retryable = false;
         for (account, raw) in &self.failed {
@@ -133,20 +186,19 @@ impl<T> Answers<T> {
             parts.push(format!("{account}: {error}"));
         }
         let folders = |names: &[String]| folder_names_shown(names);
-        if self.failed.is_empty() {
+        // "No account" only where more than one was asked: a call that
+        // named one account among several read that one alone.
+        if self.failed.is_empty() && self.missing.len() > 1 {
             let each: Vec<String> = self
                 .missing
                 .iter()
                 .map(|(account, names)| format!("Folders of {account}: {}.", folders(names)))
                 .collect();
-            parts.push(format!(
-                "No account has the folder \"{folder}\". {}",
-                each.join(" ")
-            ));
+            parts.push(format!("{none_has} {}", each.join(" ")));
         } else {
             for (account, names) in &self.missing {
                 parts.push(format!(
-                    "{account} has no folder \"{folder}\" (its folders: {})",
+                    "{account} {one_lacks} (its folders: {})",
                     folders(names)
                 ));
             }
@@ -224,9 +276,10 @@ mod tests {
 
     #[test]
     fn nothing_read_lists_the_folders_or_the_failures() {
-        let v: Value =
-            serde_json::from_str(&answers(&[], &[], &["Privat", "Arbeit"]).nothing_read("X"))
-                .unwrap();
+        let v: Value = serde_json::from_str(
+            &answers(&[], &[], &["Privat", "Arbeit"]).nothing_read(Asked::List("X")),
+        )
+        .unwrap();
         assert_eq!(
             v["error"],
             "No account has the folder \"X\". Folders of Privat: INBOX, Archiv. Folders of \
@@ -235,7 +288,8 @@ mod tests {
         assert_eq!(v["retryable"], false);
 
         let v: Value = serde_json::from_str(
-            &answers(&[], &[("Arbeit", "Connection refused")], &["Privat"]).nothing_read("X"),
+            &answers(&[], &[("Arbeit", "Connection refused")], &["Privat"])
+                .nothing_read(Asked::List("X")),
         )
         .unwrap();
         assert_eq!(
@@ -249,9 +303,10 @@ mod tests {
     /// that account's inbox before it lists the folders.
     #[test]
     fn nothing_read_points_from_an_account_name_to_the_account() {
-        let v: Value =
-            serde_json::from_str(&answers(&[], &[], &["Privat", "Arbeit"]).nothing_read("arbeit"))
-                .unwrap();
+        let v: Value = serde_json::from_str(
+            &answers(&[], &[], &["Privat", "Arbeit"]).nothing_read(Asked::List("arbeit")),
+        )
+        .unwrap();
         let error = v["error"].as_str().unwrap();
         assert!(
             error.starts_with(
@@ -259,6 +314,84 @@ mod tests {
                  \"INBOX\". No account has the folder"
             ),
             "{error}"
+        );
+    }
+
+    /// The hint for an account name passed as the folder fits the tool: a
+    /// list reads the account's inbox, a search leaves out folder and so
+    /// searches every folder of the account. Pointed at INBOX, a search
+    /// looked in the inbox alone (rules of 10.12.2026: never a wrong path).
+    /// Where the server looked for the folder itself (`list_drafts`), the
+    /// caller passed none: an account called "Drafts" gets no hint, and the
+    /// error says what the server looked for, a drafts folder it knows by
+    /// name, not a folder "Drafts" nobody asked for.
+    #[test]
+    fn the_account_hint_fits_the_tool_and_only_a_folder_the_caller_named() {
+        let error = |answers: &Answers<u32>, asked| {
+            let v: Value = serde_json::from_str(&answers.nothing_read(asked)).unwrap();
+            v["error"].as_str().unwrap().to_string()
+        };
+        let two = answers(&[], &[], &["Privat", "Arbeit"]);
+        let search = error(&two, Asked::Search("arbeit"));
+        assert!(
+            search.starts_with(
+                "\"arbeit\" is an account: to search it, pass account \"Arbeit\" and leave out \
+                 folder. No account has the folder \"arbeit\"."
+            ),
+            "{search}"
+        );
+        assert!(!search.contains("folder \"INBOX\""), "{search}");
+        assert!(error(&two, Asked::List("arbeit")).starts_with(
+            "\"arbeit\" is an account: to read its inbox, pass account \"Arbeit\" and \
+                 folder \"INBOX\"."
+        ));
+        // One account read, the one a call named among several: the error
+        // speaks of it alone, the others were not asked.
+        let drafts = error(&answers(&[], &[], &["Drafts"]), Asked::Drafts);
+        assert_eq!(
+            drafts,
+            "Drafts has no drafts folder the server knows by name (its folders: INBOX, Archiv)"
+        );
+        assert_eq!(
+            error(&answers(&[], &[], &["Privat", "Arbeit"]), Asked::Drafts),
+            "No account has a drafts folder the server knows by name (such as Drafts or \
+             Entwürfe). Folders of Privat: INBOX, Archiv. Folders of Arbeit: INBOX, Archiv."
+        );
+        let mixed = error(
+            &answers(&[], &[("Arbeit", "Connection refused")], &["Privat"]),
+            Asked::Drafts,
+        );
+        assert_eq!(
+            mixed,
+            "Arbeit: Connection refused; Privat has no drafts folder the server knows by name \
+             (its folders: INBOX, Archiv)"
+        );
+    }
+
+    /// The way to an account's inbox is offered only where that account
+    /// lists INBOX: left out of its `allowed_folders`, INBOX is refused, and
+    /// the hint led there (rules of 10.12.2026: never a wrong path). To
+    /// search the account needs no inbox.
+    #[test]
+    fn the_way_to_an_inbox_is_offered_only_where_the_account_lists_it() {
+        let error = |answers: &Answers<u32>, asked| {
+            let v: Value = serde_json::from_str(&answers.nothing_read(asked)).unwrap();
+            v["error"].as_str().unwrap().to_string()
+        };
+        let mut two = answers(&[], &[], &["Privat", "Arbeit"]);
+        two.missing[1].1 = vec!["Rechnungen".into()];
+        let list = error(&two, Asked::List("arbeit"));
+        assert!(
+            list.starts_with("No account has the folder \"arbeit\"."),
+            "{list}"
+        );
+        let search = error(&two, Asked::Search("arbeit"));
+        assert!(
+            search.starts_with(
+                "\"arbeit\" is an account: to search it, pass account \"Arbeit\" and leave out \
+                 folder."
+            ),
+            "{search}"
         );
     }
 
