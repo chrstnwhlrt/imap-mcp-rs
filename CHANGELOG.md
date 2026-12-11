@@ -3,16 +3,25 @@
 Notable changes per release. Versions follow [semantic versioning](https://semver.org):
 the MCP tool surface and the config format are the public API.
 
-## Unreleased
+## 4.0.0
 
 Christian's rules of 10.12.2026 for the servers measured with Gemma: the
 interface stays strict, and an error that interprets what went wrong never
 leads down a wrong path. Every form the server takes is named in the schema
 or refused with what applies, and every hint holds in each case it appears
-in. `initialize` and `server/discover` are byte for byte those of 3.3.3.
-`tools/list` differs by the description of `list_folders`, of `folder` in
-`list_emails`, of `folder`, `since`, `before` and `message_id` in
-`search_emails`, and of `replaces_uid` in the three draft tools.
+in. A major version, since calls that 3.3.3 took are refused now: a folder
+passed by a role word in German or another spelling (`Papierkorb`,
+`Posteingang`), `unread_only` on `search_emails`, a `message_id` with its
+brackets as HTML escapes, a date without its leading zeros and a `limit` or
+`max_messages` of 0. `initialize` and `server/discover` are byte for byte
+those of 3.3.3 apart from the version. `tools/list` differs by the
+description of `list_folders`, of `folder` in `list_emails`, of `folder`,
+`since`, `before` and `message_id` in `search_emails`, and of `replaces_uid`
+in the three draft tools. Gemma 4 E4B measured through Otomo, two runs each,
+got 62 of 66 requests of the catalogue right (3.3.3: 61) and 24 of 28
+held-back ones (3.3.3: 26). The two runs it lost hang on no refused form.
+Claude got its 28 requests right with either version. The measurement ran
+before the last two fixes, which answer every call recorded in it the same.
 
 ### Changed
 
