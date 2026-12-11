@@ -1099,6 +1099,10 @@ async fn missing_folders_are_refused_with_the_existing_names() {
         err.contains("Folders: INBOX, B&APw-cher (Bücher), Drafts"),
         "{err}"
     );
+    // A read is not pointed at delete_email, though the account may delete:
+    // the way to the trash belongs to a move whose target is missing (rules
+    // of 10.12.2026: no hint that leads elsewhere).
+    assert!(!err.contains("delete_email"), "{err}");
 
     let (rows, _, _) = client
         .list_emails("INBOX", 1, 0, false)
@@ -1111,6 +1115,7 @@ async fn missing_folders_are_refused_with_the_existing_names() {
         .expect_err("a missing target must be refused")
         .to_string();
     assert!(err.contains("\"Archiv\" does not exist"), "{err}");
+    assert!(err.contains("call delete_email"), "{err}");
     let (after, _, _) = client
         .list_emails("INBOX", 1, 0, false)
         .await
@@ -1159,6 +1164,7 @@ async fn folder_names_resolve_as_people_say_them() {
         .to_string();
     assert!(err.contains("\"Größe\" does not exist"), "{err}");
     assert!(err.contains("Folders: INBOX"), "{err}");
+    assert!(!err.contains("delete_email"), "{err}");
 
     // A read over several accounts asks without an error: the wire name,
     // or none when the account lacks the folder, ASCII or not.

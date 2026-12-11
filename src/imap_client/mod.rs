@@ -1257,10 +1257,13 @@ impl ImapClient {
                 // and subsequent FETCH/SEARCH fail with "no mailbox selected".
                 self.selected_folder = None;
                 let err = self.check_error(e.into());
+                // The way to the trash belongs to a move whose target is
+                // missing (see `move_emails`): a read of a mistyped folder
+                // pointed at delete_email led away from what was asked.
                 if says_nonexistent(&err.to_string())
                     && let Some(names) = self.folder_list_without(folder).await
                 {
-                    return Err(unknown_folder_error(folder, &names, self.may_delete()));
+                    return Err(unknown_folder_error(folder, &names, false));
                 }
                 return Err(err);
             }
@@ -1299,12 +1302,24 @@ impl ImapClient {
     /// name with other characters is refused here: no wire name has them,
     /// IMAP encodes those as modified UTF-7.
     pub async fn resolve_folder(&mut self, requested: &str) -> Result<String> {
+        self.resolve(requested, false).await
+    }
+
+    /// [`Self::resolve_folder`] for the target of a move: where the account
+    /// may delete, the error for a missing target points at `delete_email`,
+    /// the way to the trash, as `move_emails` does for an ASCII name.
+    pub async fn resolve_target_folder(&mut self, requested: &str) -> Result<String> {
+        let trash_hint = self.may_delete();
+        self.resolve(requested, trash_hint).await
+    }
+
+    async fn resolve(&mut self, requested: &str, trash_hint: bool) -> Result<String> {
         if let Some(name) = self.find_folder(requested).await? {
             return Ok(name);
         }
         if !requested.is_ascii() {
             let names = self.get_folder_names().await?;
-            return Err(unknown_folder_error(requested, &names, self.may_delete()));
+            return Err(unknown_folder_error(requested, &names, trash_hint));
         }
         Ok(requested.to_string())
     }
@@ -2972,8 +2987,10 @@ fn says_nonexistent(message: &str) -> bool {
 
 /// The error for a folder the account does not have, naming the ones it has
 /// so the next call can take one instead of guessing again (see
-/// [`folder_names_shown`]). `trash_hint`: the account may delete, so the
-/// error can point at `delete_email` for a model looking for the trash.
+/// [`folder_names_shown`]). `trash_hint`: the folder is the target of a
+/// move and the account may delete, so the error can point at
+/// `delete_email` for a model looking for the trash. Said on a read, it
+/// pointed away from what was asked.
 fn unknown_folder_error(folder: &str, names: &[String], trash_hint: bool) -> anyhow::Error {
     // The last sentence names the next call: "use delete_email" alone made a
     // model tell the user which folder to use instead of making the call.

@@ -114,10 +114,6 @@ const POINTERS: &[Pointer] = &[
     },
 ];
 
-/// Parameters left out of the schema: aliases, which only double another
-/// parameter. A call that sends one still works.
-const ALIASES: &[(&str, &str)] = &[("search_emails", "unread_only")];
-
 /// The tools whose `body` is the user's message, completed by [`SIGNED`]
 /// where the server signs the draft.
 const DRAFT_BODIES: &[&str] = &["draft_reply", "draft_email", "draft_forward"];
@@ -152,17 +148,11 @@ pub fn apply<S>(router: &mut ToolRouter<S>, config: &ServerConfig) {
         }
 
         let mut schema = stripped(&route.attr.input_schema);
-        let mut hidden: Vec<&str> = ALIASES
-            .iter()
-            .filter(|(tool, _)| *tool == name)
-            .map(|(_, param)| *param)
-            .collect();
         if !abilities.several_accounts {
-            hidden.push("account");
+            remove_properties(&mut schema, &["account"]);
         } else if !READS_EVERY_ACCOUNT.contains(&name) {
             require(&mut schema, "account");
         }
-        remove_properties(&mut schema, &hidden);
         if DRAFT_BODIES.contains(&name) {
             if abilities.signed {
                 sign_body(&mut schema);
@@ -678,10 +668,6 @@ mod tests {
         let search = tool(&tools, "search_emails");
         let properties = search.input_schema["properties"].as_object().unwrap();
         assert!(properties.contains_key("text") && properties.contains_key("folder"));
-        assert!(
-            !properties.contains_key("unread_only"),
-            "the alias is served"
-        );
         let get = tool(&tools, "get_email");
         assert_eq!(
             get.input_schema["required"],

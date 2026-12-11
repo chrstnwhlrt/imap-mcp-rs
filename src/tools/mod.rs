@@ -73,6 +73,16 @@ pub(crate) async fn folder_for(client: &mut ImapClient, requested: &str) -> Resu
     resolved.map_err(|e| error_json(&client.check_error(e).to_string()))
 }
 
+/// [`folder_for`] for the target of a move (see
+/// [`ImapClient::resolve_target_folder`]).
+pub(crate) async fn target_folder_for(
+    client: &mut ImapClient,
+    requested: &str,
+) -> Result<String, String> {
+    let resolved = client.resolve_target_folder(requested).await;
+    resolved.map_err(|e| error_json(&client.check_error(e).to_string()))
+}
+
 #[derive(Debug, Clone)]
 pub struct ImapMcpServer {
     pub config: ServerConfig,
@@ -85,11 +95,20 @@ pub struct ImapMcpServer {
     tool_router: ToolRouter<Self>,
     /// What the handshake sends, built for the configured accounts.
     instructions: String,
-    /// Every parameter each tool takes, also those the served schema leaves
-    /// out (an alias, `account` with one account): what a call may send
-    /// without being refused (see [`Self::unknown_parameters`]).
+    /// Every parameter each tool takes, also `account`, which the served
+    /// schema leaves out with one account: what a call may send without
+    /// being refused (see [`Self::unknown_parameters`]).
     parameters: HashMap<String, Vec<String>>,
 }
+
+/// What a tool takes for a parameter that another tool spells differently,
+/// said in the refusal of that spelling. Taken as an alias, it was a
+/// parameter the schema did not name.
+const OTHER_SPELLINGS: &[(&str, &str, &str)] = &[(
+    "search_emails",
+    "unread_only",
+    "For unread emails only, pass is_read: false.",
+)];
 
 impl ImapMcpServer {
     /// The server with the tools, schemas and instructions the configured
@@ -186,6 +205,11 @@ impl ImapMcpServer {
                 }
             );
         }
+        for (owner, key, own_spelling) in OTHER_SPELLINGS {
+            if *owner == tool && names.contains(key) {
+                let _ = write!(message, " {own_spelling}");
+            }
+        }
         Some(message)
     }
 
@@ -203,6 +227,26 @@ impl ImapMcpServer {
         &self,
         account: Option<&str>,
     ) -> Result<(&AccountConfig, Arc<Mutex<ImapClient>>), String> {
+        self.resolve_account(account, "the account the email's row names")
+    }
+
+    /// [`Self::resolve_client`] for a new email, which has no row to take
+    /// its account from: the error for a left-out account asks for the
+    /// account to write from.
+    pub fn resolve_sender(
+        &self,
+        account: Option<&str>,
+    ) -> Result<(&AccountConfig, Arc<Mutex<ImapClient>>), String> {
+        self.resolve_account(account, "the account to write from")
+    }
+
+    /// The account `account` names, or the only one; `which` says in the
+    /// error for a left-out account which account the call needs.
+    fn resolve_account(
+        &self,
+        account: Option<&str>,
+        which: &str,
+    ) -> Result<(&AccountConfig, Arc<Mutex<ImapClient>>), String> {
         let account = named(account);
         let available = || {
             self.config
@@ -214,8 +258,7 @@ impl ImapMcpServer {
         };
         if account.is_none() && self.config.accounts.len() > 1 {
             return Err(format!(
-                "Several accounts are configured: pass `account`, the account the email's row \
-                 names. Available: {}",
+                "Several accounts are configured: pass `account`, {which}. Available: {}",
                 available()
             ));
         }
@@ -815,6 +858,29 @@ mod tests {
         }
     }
 
+    /// `unread_only` is the spelling of `list_emails`; `search_emails`
+    /// filters with `is_read`. Taken there as an alias, it was a second
+    /// parameter the schema did not name (rules of 10.12.2026): it is refused
+    /// like any other, and the refusal says what `search_emails` takes for it.
+    #[test]
+    fn search_emails_refuses_unread_only_and_names_its_own_spelling() {
+        let server = server_with_accounts(1);
+        let refusal = server
+            .unknown_parameters(
+                "search_emails",
+                &arguments(serde_json::json!({"unread_only": true})),
+            )
+            .expect("unread_only must be refused on search_emails");
+        assert!(
+            refusal.starts_with("search_emails has no parameter unread_only."),
+            "{refusal}"
+        );
+        assert!(
+            refusal.ends_with(" For unread emails only, pass is_read: false."),
+            "{refusal}"
+        );
+    }
+
     /// A parameter a tool does not have is refused, not ignored: on
     /// 07.12.2026 `list_emails` with `since` listed the newest emails of
     /// every date without a word. The refusal names what the tool takes and
@@ -842,7 +908,7 @@ mod tests {
             None
         );
         // Left out of the served schema, still taken: `account` with one
-        // account, and the alias `unread_only` of search_emails.
+        // account.
         assert_eq!(
             refusal(
                 "get_email",
@@ -850,7 +916,6 @@ mod tests {
             ),
             None
         );
-        assert_eq!(refusal("search_emails", json!({"unread_only": true})), None);
         // A parameter many tools have names none of them.
         assert_eq!(
             refusal(
