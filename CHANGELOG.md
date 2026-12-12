@@ -3,6 +3,87 @@
 Notable changes per release. Versions follow [semantic versioning](https://semver.org):
 the MCP tool surface and the config format are the public API.
 
+## 4.0.1
+
+Security updates of serde_json and url, and the crates released since
+4.0.0 apart from rmcp and aws-lc-rs. `initialize`, `server/discover` and
+`tools/list` are byte for byte those of 4.0.0 for nine configs and three
+protocol versions. The 201 tool calls recorded in the Gemma measurement of
+11 December were replayed in the kit's world, once after `initialize`
+under 2025-11-25 and once after `server/discover` under 2026-07-28. Their
+raw answers are those of 4.0.0 apart from the Message-ID each new draft
+gets afresh and five of the 402 answers that differ only in a time: the
+second at which a draft of the run was saved, or the dates the world gives
+its emails from the minute of its reset. Every email of that world with an
+HTML part carries a plain-text part as well, so no recorded call reads the
+text of an HTML-only email, which mail-parser now renders differently.
+
+### Security
+
+- **serde_json 1.0.157** fixes three advisories of 6 December 2026:
+  parsing a `Value` from untrusted input could overflow the stack
+  (RUSTSEC-2026-0650), a `RawValue` deserialized from a map skipped JSON
+  validation (RUSTSEC-2026-0649) and a `bool` map key could produce an
+  error message that is not UTF-8 (RUSTSEC-2026-0659). The server parses
+  every request with serde_json. The `raw_value` feature that
+  RUSTSEC-2026-0649 concerns is not enabled.
+- **url 2.5.9** fixes a stack overflow in `Url::origin()` on nested
+  `blob:` URLs (RUSTSEC-2026-0592). url comes in through ammonia, and
+  neither ammonia nor this server calls `origin()`.
+- **ammonia 4.2.6** checks the URL in the `cite` attribute of
+  `blockquote`, `q`, `ins` and `del` against the allowed schemes, and a
+  table with many foster-parented children no longer takes quadratic time
+  to parse. ammonia cleans the sender's HTML that `draft_reply` and
+  `draft_forward` quote. A `cite` with a scheme other than http, https,
+  mailto, tel and cid, such as `cite="mid:..."` or a `javascript:` URL,
+  is now dropped from the quote, which looks the same.
+- **rustls 0.23.49 leads with post-quantum key exchange.** A TLS 1.3
+  connection to the mail server offers X25519MLKEM768 first and sends a
+  second key share for P-384, which rustls now prefers to X25519. 4.0.0
+  offered X25519 first and X25519MLKEM768 last. Connections to Gmail and
+  Outlook 365 work as before.
+
+### Changed
+
+- **The text of an email with only an HTML part keeps its words apart.**
+  mail-parser 1.0.4 ends the line at block elements and separates table
+  cells with a space. `get_email` read
+  `<div>Termine im Dezember</div><div>Montag: Training</div>` as
+  `Termine im DezemberMontag: Training` and a table row as `OrtHalle 2`,
+  and the snippet of `list_emails` and `search_emails` and the plain-text
+  quote of `draft_reply` and `draft_forward` ran the words together the
+  same way.
+- **An address with a quoted local part stays one address.** A sender
+  written without angle brackets as `"john smith"@example.com` used to
+  become the name `john smith` with the address `@example.com`. Two new
+  unit tests hold this and the text of an HTML-only email. With the
+  crates of 4.0.0 both fail.
+- **rmcp stays at 3.11.0.** rmcp 3.13.0 answers a `tools/call` whose
+  `arguments` is `null` with the error -32602, where 4.0.0 runs the tool
+  as if they were left out, and refuses a `tools/list` with a cursor this
+  server never issued. Both follow the MCP specification, but they refuse
+  calls that 4.0.0 takes.
+- jiff 1.1.1 fixes the rounding of spans and civil differences and two
+  cases of POSIX time zone rules. This server rounds no span. tokio
+  1.54.2 copes with wakers that panic. chrono 0.4.46, anyhow, encodify,
+  mio, socket2, toml and other crates come within their ranges.
+- `Cargo.toml` asks for serde_json 1.0.157, mail-parser 1.0.4 and serde
+  1.0.230, since 1.0.229 was yanked.
+- The flake's inputs moved to their state of 11 December 2026 for
+  rust-overlay, 10 December for nixpkgs and 1 December for crane. The
+  toolchain is Rust 1.100.1. `rust-version` stays at 1.98 and the tests
+  pass with that version.
+- cargo audit reports no vulnerability, only chrono (RUSTSEC-2026-0543)
+  and pin-utils (RUSTSEC-2026-0441) as unmaintained, as for 4.0.0.
+  aws-lc-rs 1.20.0, published on 12 December, is left for a later
+  release. Apart from it and rmcp every crate in the tree is at its
+  newest version, and no major version is outstanding.
+- The README gives the 115 checks of the end-to-end script, where it
+  still said 108.
+
+444 unit tests (441 in the library, three in the binary), 26 GreenMail
+integration tests and 115 checks in the MCP end-to-end script.
+
 ## 4.0.0
 
 Christian's rules of 10.12.2026 for the servers measured with Gemma: the

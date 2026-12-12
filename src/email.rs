@@ -2303,6 +2303,59 @@ mod tests {
         assert!(!parse_email(1, "INBOX", raw.as_bytes(), vec![]).body_parts_diverge);
     }
 
+    /// The text of an HTML-only mail comes from mail-parser's conversion.
+    /// Up to mail-parser 1.0.2 that ran words together across block
+    /// elements and table cells (`DezemberMontag`, `OrtHalle`), in the body
+    /// a model reads, in the snippet and in the plain-text quote of a reply.
+    #[test]
+    fn html_only_mail_keeps_words_apart_at_blocks_and_cells() {
+        let raw = "From: a@example.com\r\nSubject: T\r\nMIME-Version: 1.0\r\n\
+                   Content-Type: text/html; charset=utf-8\r\n\r\n\
+                   <html><body><div>Termine im Dezember</div><div>Montag: Training</div>\
+                   <ul><li>Dienstag: Vorstand</li><li>Freitag: Feier</li></ul>\
+                   <table><tr><td>Ort</td><td>Halle 2</td></tr></table></body></html>\r\n";
+        let email = parse_email(1, "INBOX", raw.as_bytes(), vec![]);
+        let words: Vec<&str> = email.body_text.split_whitespace().collect();
+        assert_eq!(
+            words,
+            [
+                "Termine",
+                "im",
+                "Dezember",
+                "Montag:",
+                "Training",
+                "Dienstag:",
+                "Vorstand",
+                "Freitag:",
+                "Feier",
+                "Ort",
+                "Halle",
+                "2"
+            ],
+            "{:?}",
+            email.body_text
+        );
+        let row = summarize(email, SNIPPET_LEN);
+        assert!(
+            row.snippet
+                .starts_with("Termine im Dezember Montag: Training"),
+            "{:?}",
+            row.snippet
+        );
+    }
+
+    /// A sender written without angle brackets whose local part is quoted.
+    /// Up to mail-parser 1.0.1 it became the name `john smith` with the
+    /// address `@example.com`.
+    #[test]
+    fn a_quoted_local_part_stays_in_the_address() {
+        let raw = b"From: \"john smith\"@example.com\r\nSubject: T\r\n\
+                    Content-Type: text/plain; charset=utf-8\r\n\r\nHallo\r\n";
+        let from = parse_email(1, "INBOX", raw, vec![]).from.expect("a sender");
+        assert_eq!(from.address, "\"john smith\"@example.com");
+        assert_eq!(from.name, None);
+    }
+
     /// A file of `n` bytes as mailers write one: base64 in 76-column lines.
     fn file_lines(n: usize) -> String {
         use base64::Engine as _;

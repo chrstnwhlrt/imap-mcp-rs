@@ -18,12 +18,12 @@ rmcp = { version = "3.10.0", features = ["server", "macros", "transport-io"] }
 # Every feature the code uses, spelled out: `time`, `net`, `sync` and `io-util`
 # were only enabled through other crates' feature requests before.
 tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "io-std", "io-util", "fs", "net", "sync", "time"] }
-serde = { version = "1.0.229", features = ["derive"] }
+serde = { version = "1.0.230", features = ["derive"] }
 # `preserve_order`: a response lists its keys in the order the code writes
 # them, so counts and `has_more` come before the rows (a small model often
 # answers from the start of a result), and tool schemas keep the field
 # order of their request types instead of an alphabetical one.
-serde_json = { version = "1.0.154", features = ["preserve_order"] }
+serde_json = { version = "1.0.157", features = ["preserve_order"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 anyhow = "1.0.104"
@@ -33,7 +33,7 @@ async-imap = { version = "0.12.0", default-features = false, features = ["runtim
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws-lc-rs", "tls12"] }
 rustls = { version = "0.23.46", default-features = false, features = ["aws-lc-rs", "tls12", "std"] }
 webpki-roots = "1.0.12"
-mail-parser = "1.0.1"
+mail-parser = "1.0.4"
 # Without default features: `gethostname` only feeds mail-builder's own
 # Message-ID fallback. Every draft sets its Message-ID explicitly, and the
 # fallback is exactly how the machine's hostname used to leak into drafts —
