@@ -138,8 +138,8 @@ const DRAFT_BODIES: &[&str] = &["draft_reply", "draft_email", "draft_forward"];
 /// signature ended up below its own "Viele Grüße, Ulrike".
 const SIGNED: &str = ", without a closing greeting or name: the server adds the user's signature";
 
-/// The other way round for a signature that is only a footer: told to
-/// leave greeting and name to a signature of company details, models wrote
+/// The other way round for a signature that is only a footer: a model told
+/// to leave greeting and name to a signature of company details writes
 /// emails without either (findings of 17 December 2026).
 const FOOTED: &str =
     ", ending with a closing greeting and name: the server adds only a footer below";
@@ -848,8 +848,8 @@ mod tests {
     }
 
     /// A signature that is only a footer (`signature_is_footer`) asks for
-    /// the closing greeting and name instead of leaving them out: the
-    /// Office drafts of 17 December came without either. Configurations
+    /// the closing greeting and name instead of leaving them out, as the
+    /// texts of 17 December asked of the Office drafts. Configurations
     /// without the key keep their texts, which the tests above pin.
     #[test]
     fn a_footer_asks_for_greeting_and_name_in_the_draft_body() {

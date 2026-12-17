@@ -24,34 +24,34 @@ account on Outlook 365.
 
 ### Added
 
-- **`signature_is_footer`** for an account whose signature is only a
-  footer, such as company details, without a closing greeting and name.
-  The draft texts said of every signature that the server adds it and that
-  the model should leave greeting and name out, so drafts from an account
-  whose signature is a company footer came without either. With the key,
-  the `body` of `draft_reply`, `draft_email` and `draft_forward` asks for
-  them ("The server adds only a footer to drafts from Office: end those
-  with a closing greeting and name."), and where every account that drafts
-  has such a footer, the instructions say so as well. Without the key
-  nothing changes.
+- **`signature_is_footer`** for an account whose signature is only a footer,
+  such as company details, without a closing greeting and name. The draft
+  texts said of every signature that the server adds it and that the model
+  should leave greeting and name out, which is wrong for an account whose
+  signature is a company footer: a model following them writes drafts
+  without either. With the key, the `body` of `draft_reply`, `draft_email`
+  and `draft_forward` asks for them ("The server adds only a footer to
+  drafts from Office: end those with a closing greeting and name."), and
+  where every account that drafts has such a footer, the instructions say so
+  as well. Without the key nothing changes.
 
 ### Fixed
 
 - **The subject of a reply or forward follows Outlook on the web.** A
   subject that began with a known reply prefix (`Re:`, `AW:`, `Antw:`,
-  `Antwort:`) stayed as it was, so replies from a German account to a
-  "Re: ..." or an "Antwort: ..." of HCL Notes went out without the "AW: "
-  that the user's own replies from Outlook on the web carry. The account's
-  prefix now goes in front of the original subject after dropping one short
-  prefix at its start: one to three characters other than a blank or a
-  digit, then a colon, as Exchange splits off the prefix of an incoming
-  subject ([MS-OXCMAIL], "Normalizing the Subject"). Of 103 replies and
-  forwards the user wrote in Outlook on the web to a subject with a prefix,
-  94 got the subject this rule gives: "Re:", "RE:", "AW:", "WG:" and
-  "Fwd:" were dropped, "Antwort:" of HCL Notes stayed. In eight Outlook
-  kept a short prefix, and one subject was edited by hand. Forwards follow
-  the same rule with `WG:` and `Fwd:`. A revision keeps the subject the
-  user changed in the mail program, as before.
+  `Antwort:`) stayed as it was, so replies from a German account to a "Re:
+  ..." or an "Antwort: ..." of HCL Notes went out without the "AW: " that
+  the user's own replies from Outlook on the web carry. The account's prefix
+  now goes in front of the original subject after dropping one short prefix
+  at its start: one to three characters other than a blank or a digit, then
+  a colon, as Exchange splits off the prefix of an incoming subject
+  ([MS-OXCMAIL], "Normalizing the Subject"). Of 103 replies and forwards the
+  user wrote in Outlook on the web to a subject with a prefix, 94 got the
+  subject this rule gives: "Re:", "RE:", "AW:", "WG:" and "Fwd:" were
+  dropped, "Antwort:" of HCL Notes stayed. One more differs only by a blank,
+  and in eight Outlook kept a short prefix. Forwards follow the same rule
+  with `WG:` and `Fwd:`. A revision keeps the subject the user changed in
+  the mail program, as before.
 - **A search that left emails unread no longer says "No match".** Where the
   mail server cannot judge every criterion itself (a word outside ASCII on
   Outlook 365, `has_attachments`), imap-mcp-rs reads the candidates itself,
