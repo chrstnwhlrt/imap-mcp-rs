@@ -1524,17 +1524,12 @@ pub async fn search_emails(server: &ImapMcpServer, req: SearchEmailsRequest) -> 
         });
     }
     let tag = server.several_accounts();
-    let mut per_account = Vec::new();
-    let mut matched: u32 = 0;
-    let mut all_results = Vec::new();
-    for (account, (mut rows, account_matched)) in done {
-        if tag {
-            name_rows(&mut rows, &account);
-        }
-        matched = matched.saturating_add(account_matched);
-        per_account.push(json!({"account": account, "matched": account_matched}));
-        all_results.extend(rows);
-    }
+    let Gathered {
+        per_account,
+        matched,
+        rows: all_results,
+        unread,
+    } = gather(done, tag);
     // What the search covered: the account, or the counts per account with
     // what failed and which accounts lack the folder.
     let mut head = Map::new();
@@ -1569,10 +1564,43 @@ pub async fn search_emails(server: &ImapMcpServer, req: SearchEmailsRequest) -> 
             group_by_thread,
             compact: req.compact.unwrap_or(false),
             hint: nothing_found
-                .then(|| search_hint(server, &req, folder.is_some(), newest.is_some())),
+                .then(|| search_hint(server, &req, folder.is_some(), newest.is_some(), &unread)),
             newest,
         },
     )
+}
+
+/// The accounts' answers to a search taken together: the rows, named by
+/// account where several are configured, what matched per account and in
+/// all, and the folders left unread.
+struct Gathered {
+    per_account: Vec<Value>,
+    matched: u32,
+    rows: Vec<EmailSummary>,
+    unread: Vec<Unread>,
+}
+
+fn gather(done: Vec<(String, Found)>, tag: bool) -> Gathered {
+    let mut all = Gathered {
+        per_account: Vec::new(),
+        matched: 0,
+        rows: Vec::new(),
+        unread: Vec::new(),
+    };
+    for (account, (mut rows, matched, unread)) in done {
+        if tag {
+            name_rows(&mut rows, &account);
+        }
+        all.matched = all.matched.saturating_add(matched);
+        all.per_account
+            .push(json!({"account": account, "matched": matched}));
+        all.rows.extend(rows);
+        all.unread.extend(unread.into_iter().map(|u| Unread {
+            account: tag.then(|| account.clone()),
+            ..u
+        }));
+    }
+    all
 }
 
 /// The criteria for the hosts of one kind among `targets` (see
@@ -1618,7 +1646,7 @@ impl Search<'_> {
         client_arc: &std::sync::Arc<tokio::sync::Mutex<crate::imap_client::ImapClient>>,
         criteria: &str,
         filter: &ClientFilter,
-    ) -> Answer<(Vec<EmailSummary>, u32)> {
+    ) -> Answer<Found> {
         let mut client = client_arc.lock().await;
         let folders = match self.folder {
             Some(folder) if self.single => match client.resolve_folder(folder).await {
@@ -1645,7 +1673,7 @@ impl Search<'_> {
         // Release the mutex before CPU-bound filtering and dedup so parallel
         // tool calls on the same account aren't blocked.
         drop(client);
-        let (mut rows, server_matched) = match searched {
+        let (mut rows, server_matched, unread) = match searched {
             Ok(found) => found,
             Err(e) => return Answer::Failed(e),
         };
@@ -1691,7 +1719,7 @@ impl Search<'_> {
         let matched = server_matched
             .saturating_sub(u32::try_from(copies).unwrap_or(u32::MAX))
             .max(u32::try_from(rows.len()).unwrap_or(u32::MAX));
-        Answer::Done((rows, matched))
+        Answer::Done((rows, matched, unread))
     }
 }
 
@@ -1760,8 +1788,13 @@ fn search_hint(
     req: &SearchEmailsRequest,
     folder_given: bool,
     newest: bool,
+    unread: &[Unread],
 ) -> String {
-    let hint = empty_search_hint(folder_given, newest, names_sender(req));
+    let hint = if unread.is_empty() {
+        empty_search_hint(folder_given, newest, names_sender(req))
+    } else {
+        unread_hint(unread, newest)
+    };
     // A search that already names that account needs no pointer to it.
     let given = super::named(req.account.as_deref()).map(str::to_lowercase);
     match account_named(req, &server.config.accounts).filter(|(_, account)| {
@@ -1835,12 +1868,70 @@ fn empty_search_hint(folder_given: bool, newest: bool, sender_given: bool) -> St
     if folder_given {
         hint.push_str(", or leave out `folder` to search every folder");
     }
-    hint.push_str(if newest {
-        ". `newest` lists the newest emails of INBOX: where one of them is the one the user \
-         means, as for a person named by role or a word in another form, go on with it."
+    if newest {
+        hint.push_str(". ");
+        hint.push_str(NEWEST_SENTENCE);
     } else {
-        ", or list_emails on INBOX to see the newest emails with their senders."
-    });
+        hint.push_str(", or list_emails on INBOX to see the newest emails with their senders.");
+    }
+    hint
+}
+
+/// What the `newest` rows of an empty search are for.
+const NEWEST_SENTENCE: &str = "`newest` lists the newest emails of INBOX: where one of them is the one \
+                      the user means, as for a person named by role or a word in another \
+                      form, go on with it.";
+
+/// The help after a search for words that found nothing in what it read,
+/// where folders were left unread past [`SCAN_CAP`]. "No match" said there
+/// was nothing, while the unread emails could hold it: a word with an
+/// umlaut over every folder of an Exchange account, which takes no word
+/// outside ASCII, read 500 of the 647 emails of a folder of notifications
+/// and answered "No match" next to `matched` 147 (findings of 17 December
+/// 2026).
+fn unread_hint(unread: &[Unread], newest: bool) -> String {
+    let total: u32 = unread.iter().map(|u| u.count).sum();
+    let places: Vec<String> = unread
+        .iter()
+        .enumerate()
+        .map(|(i, u)| {
+            let emails = match (i, u.count) {
+                (0, 1) => " email",
+                (0, _) => " emails",
+                _ => "",
+            };
+            let account = u
+                .account
+                .as_ref()
+                .map_or_else(String::new, |a| format!(" of {a}"));
+            format!("{}{emails} in \"{}\"{account}", u.count, u.folder)
+        })
+        .collect();
+    let places = match places.as_slice() {
+        [one] => one.clone(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+        [] => String::new(),
+    };
+    let which = if unread.len() == 1 {
+        "that folder"
+    } else {
+        "each of them"
+    };
+    let (were, them) = if total == 1 {
+        ("was", "it")
+    } else {
+        ("were", "them")
+    };
+    let mut hint = format!(
+        "Not every email was read: {places} {were} left unread, the first to arrive there, as \
+         a search reads at most {SCAN_CAP} emails per folder where the mail server cannot check \
+         every criterion itself. To read {them}, search {which} again with a narrower date range \
+         (`since`, `before`)."
+    );
+    if newest {
+        hint.push(' ');
+        hint.push_str(NEWEST_SENTENCE);
+    }
     hint
 }
 
@@ -1949,15 +2040,18 @@ fn search_rank(folder: &str) -> u8 {
 /// waited minutes for each other. A draft or a sent email is now found in
 /// the first or second folder (see [`search_rank`]). `matched` then counts
 /// the folders searched up to there.
+///
+/// Also what the folders left unread past [`SCAN_CAP`] (see [`Unread`]).
 async fn search_folders(
     client: &mut crate::imap_client::ImapClient,
     folders: &[String],
     criteria: &str,
     filter: &ClientFilter,
     search: Search<'_>,
-) -> Result<(Vec<EmailSummary>, u32), String> {
+) -> Result<Found, String> {
     let mut rows = Vec::new();
     let mut server_matched: u32 = 0;
+    let mut unread = Vec::new();
     let mut searched_any = false;
     let mut refusal: Option<String> = None;
     // A sent folder takes its date bounds as when an email was sent (see
@@ -1975,11 +2069,19 @@ async fn search_folders(
             client
                 .search_emails(folder, criteria, search.fetch_limit, search.offset, post)
                 .await
+                .map(|(rows, matched)| (rows, matched, 0))
         };
         match found {
-            Ok((results, matched)) => {
+            Ok((results, matched, left)) => {
                 searched_any = true;
                 server_matched = server_matched.saturating_add(matched);
+                if left > 0 {
+                    unread.push(Unread {
+                        account: None,
+                        folder: folder.clone(),
+                        count: left,
+                    });
+                }
                 let found = results.iter().any(|row| filter.matches(row));
                 rows.extend(results);
                 if search.first_hit && found {
@@ -2003,7 +2105,7 @@ async fn search_folders(
     }
     match refusal {
         Some(err) if !searched_any => Err(err),
-        _ => Ok((rows, server_matched)),
+        _ => Ok((rows, server_matched, unread)),
     }
 }
 
@@ -2034,7 +2136,7 @@ const SCAN_CAP: u32 = 500;
 /// candidates are read in batches, newest first, until the page is full,
 /// all of them are read or [`SCAN_CAP`] are. `matched` is what passed plus
 /// the candidates left unread: exact once all are read, an upper bound
-/// otherwise.
+/// otherwise. The candidates left unread come last, as their own count.
 async fn scan_folder(
     client: &mut crate::imap_client::ImapClient,
     folder: &str,
@@ -2042,7 +2144,7 @@ async fn scan_folder(
     post: &PostFetchFilter,
     filter: &ClientFilter,
     search: Search<'_>,
-) -> anyhow::Result<(Vec<EmailSummary>, u32)> {
+) -> anyhow::Result<(Vec<EmailSummary>, u32, u32)> {
     let need = search.offset.saturating_add(search.fetch_limit) as usize;
     let mut kept: Vec<EmailSummary> = Vec::new();
     // A message arriving between two batches moves the candidates on by
@@ -2075,15 +2177,30 @@ async fn scan_folder(
             break candidates;
         }
     };
+    let left = candidates - read;
     let matched = u32::try_from(kept.len())
         .unwrap_or(u32::MAX)
-        .saturating_add(candidates - read);
+        .saturating_add(left);
     let page = kept
         .into_iter()
         .skip(search.offset as usize)
         .take(search.fetch_limit as usize)
         .collect();
-    Ok((page, matched))
+    Ok((page, matched, left))
+}
+
+/// What a search found in one account: its rows, what matched there (see
+/// [`search_folders`]) and the folders it left unread.
+type Found = (Vec<EmailSummary>, u32, Vec<Unread>);
+
+/// What a folder search with client-side filters left unread past
+/// [`SCAN_CAP`], the candidates that arrived in the folder first. `account`
+/// is set where the search covered several accounts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Unread {
+    account: Option<String>,
+    folder: String,
+    count: u32,
 }
 
 /// Everything `render_search_payload` needs besides the rows and the head —
@@ -2937,7 +3054,7 @@ mod tests {
             text: Some("arbeit".into()),
             ..empty_req()
         };
-        let hint = search_hint(&server, &req, false, false);
+        let hint = search_hint(&server, &req, false, false, &[]);
         assert!(
             hint.starts_with(
                 "\"arbeit\" is the name of an account; search terms match the emails, not the \
@@ -2946,6 +3063,99 @@ mod tests {
             "{hint}"
         );
         assert!(!hint.contains("is an account:"), "{hint}");
+    }
+
+    /// An empty search keeps the text Gemma was measured with, word for
+    /// word: the sentence on `newest` is now shared with [`unread_hint`].
+    #[test]
+    fn the_empty_search_hint_keeps_its_measured_text() {
+        assert_eq!(
+            empty_search_hint(false, true, false),
+            "No match. Terms match as parts of words, any case: try one distinctive word. \
+             `newest` lists the newest emails of INBOX: where one of them is the one the user \
+             means, as for a person named by role or a word in another form, go on with it."
+        );
+    }
+
+    /// A search that left folders unread says so instead of "No match": the
+    /// unread emails could hold the match (findings of 17 December 2026).
+    #[test]
+    fn an_empty_search_with_unread_folders_says_so_instead_of_no_match() {
+        let one = [Unread {
+            account: None,
+            folder: "Meldungen".into(),
+            count: 147,
+        }];
+        let hint = unread_hint(&one, true);
+        assert!(!hint.contains("No match"), "{hint}");
+        assert!(
+            hint.starts_with(
+                "Not every email was read: 147 emails in \"Meldungen\" were left unread, the \
+                 first to arrive there, as a search reads at most 500 emails per folder"
+            ),
+            "{hint}"
+        );
+        assert!(
+            hint.contains("search that folder again with a narrower date range"),
+            "{hint}"
+        );
+        assert!(hint.ends_with(NEWEST_SENTENCE), "{hint}");
+
+        let several = [
+            Unread {
+                account: Some("Office".into()),
+                folder: "Meldungen".into(),
+                count: 147,
+            },
+            Unread {
+                account: Some("Office".into()),
+                folder: "INBOX".into(),
+                count: 20,
+            },
+            Unread {
+                account: Some("Gmail".into()),
+                folder: "[Gmail]/All Mail".into(),
+                count: 3,
+            },
+        ];
+        let hint = unread_hint(&several, false);
+        assert!(
+            hint.starts_with(
+                "Not every email was read: 147 emails in \"Meldungen\" of Office, 20 in \"INBOX\" \
+                 of Office and 3 in \"[Gmail]/All Mail\" of Gmail were left unread"
+            ),
+            "{hint}"
+        );
+        assert!(hint.contains("search each of them again"), "{hint}");
+        assert!(!hint.contains("`newest`"), "{hint}");
+        let single = [Unread {
+            account: None,
+            folder: "INBOX".into(),
+            count: 1,
+        }];
+        assert!(
+            unread_hint(&single, false).starts_with(
+                "Not every email was read: 1 email in \"INBOX\" was left unread, the first to \
+                 arrive there"
+            ),
+            "{}",
+            unread_hint(&single, false)
+        );
+        assert!(unread_hint(&single, false).contains("To read it, search that folder"));
+
+        // Through `search_hint`, as `search_emails` asks for it.
+        let server = offline_server(&["Privat"]);
+        let words = SearchEmailsRequest {
+            text: Some("Grüße".into()),
+            ..empty_req()
+        };
+        let hint = search_hint(&server, &words, false, true, &one);
+        assert!(hint.starts_with("Not every email was read"), "{hint}");
+        assert!(!hint.contains("No match"), "{hint}");
+        assert_eq!(
+            search_hint(&server, &words, false, true, &[]),
+            empty_search_hint(false, true, false)
+        );
     }
 
     /// The pointer from `from` to `text` belongs to a search with a sender
@@ -2957,7 +3167,7 @@ mod tests {
             text: Some("Rechnung".into()),
             ..empty_req()
         };
-        let hint = search_hint(&server, &words, false, false);
+        let hint = search_hint(&server, &words, false, false, &[]);
         assert!(!hint.contains("instead of `from`"), "{hint}");
         for sender in [
             SearchEmailsRequest {
@@ -2973,7 +3183,7 @@ mod tests {
                 ..empty_req()
             },
         ] {
-            let hint = search_hint(&server, &sender, false, false);
+            let hint = search_hint(&server, &sender, false, false, &[]);
             assert!(hint.contains("or `text` instead of `from`"), "{hint}");
         }
     }
