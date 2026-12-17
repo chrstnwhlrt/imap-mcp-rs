@@ -1082,6 +1082,111 @@ ok(
     ascii([str(_saved["subject"]), str(_saved["to"])] + _texts[:1])[:300],
 )
 
+# ===== Phase 1b: an account in German, as the user's Office account =====
+# Replies and forwards take their subject as Outlook on the web does: its own
+# prefix before the subject without one short prefix ("Re:", "AW:"), while a
+# longer one ("Antwort:" of HCL Notes) stays (findings of 17.12.2026).
+start("deutsch", account_block("Greenmail", "test", 'locale = "de"'))
+handshake()
+_other = imaplib.IMAP4_SSL("127.0.0.1", 3993, ssl_context=_ctx)
+_other.login("test", "password")
+_other.create("Betreff")
+for _n, _subject in enumerate(["Re: Projektplan", "Antwort: AW: Datenexport"]):
+    _other.append(
+        "Betreff",
+        None,
+        None,
+        (
+            f"From: Bernd <bernd@example.com>\r\nTo: test@localhost\r\n"
+            f"Message-ID: <e2e-betreff-{_n}@example.com>\r\nSubject: {_subject}\r\n\r\nbitte\r\n"
+        ).encode(),
+    )
+_other.logout()
+_rows = call("list_emails", {"folder": "Betreff"}).get("emails", [])
+_by_subject = {r["subject"]: r["uid"] for r in _rows}
+de_reply = call("draft_reply", {"folder": "Betreff", "uid": _by_subject.get("Re: Projektplan", 0), "body": "Danke"})
+de_notes = call(
+    "draft_reply", {"folder": "Betreff", "uid": _by_subject.get("Antwort: AW: Datenexport", 0), "body": "Danke"}
+)
+de_forward = call(
+    "draft_forward",
+    {"folder": "Betreff", "uid": _by_subject.get("Re: Projektplan", 0), "to": ["carol@example.com"]},
+)
+ok(
+    "draft_reply in German: \"Re:\" becomes \"AW:\", as in Outlook on the web",
+    de_reply.get("subject") == "AW: Projektplan",
+    str({k: de_reply.get(k) for k in ("subject", "error")}),
+)
+ok(
+    "draft_reply in German: \"Antwort:\" stays behind \"AW:\"",
+    de_notes.get("subject") == "AW: Antwort: AW: Datenexport",
+    str({k: de_notes.get(k) for k in ("subject", "error")}),
+)
+ok(
+    "draft_forward in German: \"WG:\" before the subject without its \"Re:\"",
+    de_forward.get("subject") == "WG: Projektplan",
+    str({k: de_forward.get(k) for k in ("subject", "error")}),
+)
+call("delete_draft", {"uids": [d["uid"] for d in (de_reply, de_notes, de_forward) if d.get("uid")]})
+
+# A search the mail server cannot judge in full (here has_attachments) reads
+# at most 500 candidates a folder. Past them it says what went unread instead
+# of "No match": the email with the attachment is among the unread ones.
+_other = imaplib.IMAP4_SSL("127.0.0.1", 3993, ssl_context=_ctx)
+_other.login("test", "password")
+_other.create("Masse")
+_other.append(
+    "Masse",
+    None,
+    None,
+    (
+        "From: Verein <verein@example.com>\r\nTo: test@localhost\r\nSubject: Plan\r\n"
+        "Message-ID: <e2e-masse-plan@example.com>\r\nMIME-Version: 1.0\r\n"
+        'Content-Type: multipart/mixed; boundary="b"\r\n\r\n'
+        "--b\r\nContent-Type: text/plain\r\n\r\nDer Verein schickt den Plan.\r\n"
+        '--b\r\nContent-Type: application/pdf\r\nContent-Disposition: attachment; filename="plan.pdf"\r\n'
+        "Content-Transfer-Encoding: base64\r\n\r\nJVBERi0=\r\n--b--\r\n"
+    ).encode(),
+)
+for _n in range(510):
+    _other.append(
+        "Masse",
+        None,
+        None,
+        (
+            f"From: Verein <verein@example.com>\r\nTo: test@localhost\r\nSubject: Rundschreiben {_n}\r\n"
+            f"Message-ID: <e2e-masse-{_n}@example.com>\r\n\r\nVerein, Rundschreiben {_n}\r\n"
+        ).encode(),
+    )
+_other.logout()
+cut = call("search_emails", {"folder": "Masse", "text": "Verein", "has_attachments": True})
+ok(
+    "search_emails past 500 candidates: says what went unread, never \"No match\"",
+    cut.get("returned") == 0
+    and cut.get("matched") == 11
+    and cut.get("has_more") is True
+    and cut.get("hint", "").startswith('Not every email was read: 11 emails in "Masse" were left unread')
+    and "No match" not in cut.get("hint", ""),
+    str({k: cut.get(k) for k in ("matched", "returned", "has_more", "hint", "error")})[:400],
+)
+_other = imaplib.IMAP4_SSL("127.0.0.1", 3993, ssl_context=_ctx)
+_other.login("test", "password")
+for _folder in ("Masse", "Betreff"):
+    _other.delete(_folder)
+_other.logout()
+
+# A signature that is only a footer asks for greeting and name in the text.
+start("fusszeile", account_block("Greenmail", "test", 'signature_html = "<p>Firma</p>"\nsignature_is_footer = true'))
+_instructions, _tools = handshake()
+_body = {t["name"]: t["inputSchema"]["properties"]["body"]["description"] for t in _tools if t["name"].startswith("draft_")}
+ok(
+    "signature_is_footer: greeting and name belong in the text",
+    "end the message with a closing greeting and name" in _instructions
+    and all(d.endswith("ending with a closing greeting and name: the server adds only a footer below.") for d in _body.values())
+    and "signature" not in _instructions,
+    str(_body)[:300],
+)
+
 # ===== Phase 2: two accounts, the second read-only =====
 # Without `account` the four reading tools read both accounts; a call on one
 # email needs the account its row names.

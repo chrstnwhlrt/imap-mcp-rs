@@ -76,10 +76,10 @@ Every client gets the same tool surface, written for the smallest model it was m
 
 - A tool that no configured account may use is not offered, and no text points at it. With every account `read_only`, a client sees the eight reading tools and `download_attachment`, and the instructions say in the user's own terms what cannot be done ("to reply, write, forward, move, mark or delete, tell the user that you can only read their mail here"), so the model tells the user instead of claiming it did
 - With one account, `account` is left out of every schema. With several, the tools that work on one email require it, and the four reading tools take it as an option (see [Multi-Account](#multi-account))
-- Where every account that can draft has a signature, the instructions and the draft texts say that the server adds it; where only some have one, the draft texts name those accounts. Either way the model leaves the closing greeting to the server instead of signing twice
+- Where every account that can draft has a signature, the instructions and the draft texts say that the server adds it; where only some have one, the draft texts name those accounts. Either way the model leaves the closing greeting to the server instead of signing twice. A signature that is only a footer (`signature_is_footer = true`) is named the other way round: the model ends those drafts with a closing greeting and name, and the footer goes below
 - Schema detail that changes nothing for the caller is left out (`$schema`, integer formats, `null` beside an optional type), and the parameters are listed in the order a model should read them
 
-A search for words that finds nothing comes with a `hint` and the ten newest INBOX emails (`newest`), each with the start of its text, from which a model picks the person the user named by role and often reads the answer right away. Where a search word is the name of an account, the hint first says that search terms match the emails, not the account they are in, and how to search only that account; it does not claim the word meant the account. The pointer from `from` to `text` comes only where a sender term was used. Responses list their counts before the rows, since a small model often answers from the start of a result.
+A search for words that finds nothing comes with a `hint` and the ten newest INBOX emails (`newest`), each with the start of its text, from which a model picks the person the user named by role and often reads the answer right away. Where the mail server cannot judge every criterion itself (a word outside ASCII on Outlook 365, `has_attachments`), imap-mcp-rs reads the candidates itself, at most 500 per folder; when that leaves emails unread and none of those read matched, the hint names the folders and how many went unread instead of saying "No match", since the match may be among them. Where a search word is the name of an account, the hint first says that search terms match the emails, not the account they are in, and how to search only that account; it does not claim the word meant the account. The pointer from `from` to `text` comes only where a sender term was used. Responses list their counts before the rows, since a small model often answers from the start of a result.
 
 ### Accounts
 
@@ -129,8 +129,9 @@ Drafts are rendered as **Outlook Web–style HTML** with proper structure: `<htm
 - **`display_name`** — Name shown in the From header (e.g. `"John Doe" <john@example.com>`)
 - **`signature_html`** — HTML signature appended to all drafts. Raw HTML is inserted (use TOML literal `'''...'''` strings to avoid escape hell)
 - **`signature_text`** — Plaintext signature for the text/plain MIME part. Optional: when unset, a text rendering is derived from `signature_html` automatically
+- **`signature_is_footer = true`** — The signature is only a footer, such as company details, without a closing greeting and name. The draft texts then ask the model to end the message with greeting and name itself, instead of leaving them to the signature. Default `false`; without a signature it changes nothing
 - **`message_id_domain`** — Domain used in generated `Message-ID` headers (`<random@domain>`). Optional: defaults to the domain of the sender address. A domain with characters outside ASCII goes in its ASCII form (`müller.de` as `xn--mller-kva.de`), as RFC 5322 asks, and one without such a form becomes `message-id.invalid`
-- **`locale = "en"` / `"de"`** — Controls reply prefix (`Re:` / `AW:`), forward prefix (`Fwd:` / `WG:`), quote labels (`From/Sent/To/Subject` / `Von/Gesendet/An/Betreff`), date format, and body font (Aptos for EN, Tahoma for DE)
+- **`locale = "en"` / `"de"`** — Controls reply prefix (`Re:` / `AW:`), forward prefix (`Fwd:` / `WG:`), quote labels (`From/Sent/To/Subject` / `Von/Gesendet/An/Betreff`), date format, and body font (Aptos for EN, Tahoma for DE). The prefix goes in front of the original subject as Outlook on the web puts it there: one short prefix at its start (one to three characters other than blanks and digits, then a colon: `Re:`, `AW:`, `WG:`) is dropped first, a longer one stays. Answered in German, `Re: Projektplan` becomes `AW: Projektplan` and `Antwort: AW: Datenexport` becomes `AW: Antwort: AW: Datenexport`
 
 **Attachments** — all draft tools accept an optional `attachments` parameter (array of local file paths). Attachment paths must be within `allowed_attachment_dirs` (default: `$XDG_RUNTIME_DIR/imap-mcp-rs` on systemd Linux, otherwise `$XDG_CACHE_HOME/imap-mcp-rs` (on macOS `~/Library/Caches/imap-mcp-rs`), with a per-user `/tmp/imap-mcp-rs-$USER` fallback — `download_attachment` saves here). Paths outside the whitelist are rejected, and symlink/`..` escapes are blocked via `canonicalize`. Per-file cap: 50 MiB, aggregate cap per draft: 100 MiB, counting what a forward or reply takes from the original. See [Security](#security) for the threat model.
 
@@ -459,6 +460,7 @@ display_name = "John Doe"           # Name in From header ("John Doe <user@gmail
 locale = "en"                       # "en" or "de" — Outlook-style draft formatting
 signature_html = '<div style="color:#888;margin-top:12px;">Best regards,<br>John Doe</div>'
 # signature_text = "Best regards,\nJohn Doe"   # text/plain signature (default: derived from signature_html)
+# signature_is_footer = true                   # the signature holds no greeting or name: the model writes them
 # message_id_domain = "example.com"            # Message-ID domain (default: domain of the sender address)
 read_only = false                   # true = only read tools, write/draft blocked
 allow_delete = true                 # false = delete_email blocked
@@ -753,7 +755,7 @@ nix develop                    # Enter dev shell
 cargo build                    # Build debug binary
 nix build                      # Build release binary
 nix flake check                # Run nix build + flake checks
-cargo test --all-targets       # Run the 444 unit tests (integration tests are #[ignore]d)
+cargo test --all-targets       # Run the 446 unit tests (integration tests are #[ignore]d)
 cargo clippy --all-targets -- -D warnings -W clippy::pedantic -W clippy::nursery
 nix profile add .              # Install release binary to PATH
 cargo fmt                      # Format code
@@ -795,12 +797,12 @@ podman rm -f imap-test                                      # stop container whe
 
 The suite covers the wire-protocol path that unit tests can't reach: TLS + IMAP login, `LIST`, FETCH + MIME decode, UID SEARCH, and STORE with server-acknowledged UIDs (the "mark_flags intersects against input" stability fix). Two sessions against one mailbox prove that a listing sees mail arriving while its folder stays selected.
 
-One layer above, `tests/e2e_mcp_all_tools.py` exercises **every one of the 19 tools** as real MCP JSON-RPC calls against the built binary — the request/response shapes an MCP client actually sees, including `has_more`, `failed`, `retryable`, the `isError` flag, `internal_date`, `dry_run` previews and the attachment `index` round trip. A second phase reads both users as two accounts (counts per account, merged rows, `folder_missing_in`, the account a call on one email needs), a third serves them read-only. Without an argument it picks `result/bin/imap-mcp-rs` first, which is only current after a `nix build`; pass the path of the binary you mean to test. The run mutates the mailbox, so always give it a fresh container:
+One layer above, `tests/e2e_mcp_all_tools.py` exercises **every one of the 19 tools** as real MCP JSON-RPC calls against the built binary — the request/response shapes an MCP client actually sees, including `has_more`, `failed`, `retryable`, the `isError` flag, `internal_date`, `dry_run` previews and the attachment `index` round trip. After the first round, an account in German checks the subjects of replies and forwards, a folder of 511 emails the hint of a search that left candidates unread, and a footer signature its texts. A second phase reads both users as two accounts (counts per account, merged rows, `folder_missing_in`, the account a call on one email needs), a third serves them read-only. Without an argument it picks `result/bin/imap-mcp-rs` first, which is only current after a `nix build`; pass the path of the binary you mean to test. The run mutates the mailbox, so always give it a fresh container:
 
 ```bash
 ./test-server.sh                     # fresh container (run right before — the sub-day search asserts a 1-hour window)
 cargo build --release                # or nix build, then pass result/bin/imap-mcp-rs
-python3 tests/e2e_mcp_all_tools.py target/release/imap-mcp-rs   # 115 checks across all 19 tools
+python3 tests/e2e_mcp_all_tools.py target/release/imap-mcp-rs   # 120 checks across all 19 tools
 podman rm -f imap-test
 ```
 
@@ -848,7 +850,7 @@ src/
 tests/
 ├── integration_greenmail.rs  End-to-end tests against GreenMail container (26 tests, `#[ignore]`-gated)
 └── e2e_mcp_all_tools.py      MCP-layer end-to-end round: all 19 tools as real JSON-RPC calls, then
-                              two accounts and two read-only accounts (115 checks)
+                              two accounts and two read-only accounts (120 checks)
 mcp-tool-test/gemma/          Measurement kit for small models: mail world, request catalog, runners
                               (see "Measuring with a small model")
 ```
