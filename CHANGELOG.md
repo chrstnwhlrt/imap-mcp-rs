@@ -45,13 +45,13 @@ account on Outlook 365.
   now goes in front of the original subject after dropping one short prefix
   at its start: one to three characters other than a blank or a digit, then
   a colon, as Exchange splits off the prefix of an incoming subject
-  ([MS-OXCMAIL], "Normalizing the Subject"). Of 103 replies and forwards the
-  user wrote in Outlook on the web to a subject with a prefix, 94 got the
-  subject this rule gives: "Re:", "RE:", "AW:", "WG:" and "Fwd:" were
-  dropped, "Antwort:" of HCL Notes stayed. One more differs only by a blank,
-  and in eight Outlook kept a short prefix. Forwards follow the same rule
-  with `WG:` and `Fwd:`. A revision keeps the subject the user changed in
-  the mail program, as before.
+  ([MS-OXCMAIL], "Normalizing the Subject"). Of 175 replies and forwards the
+  user wrote in Outlook on the web in 2025 to a subject with a prefix, 172
+  got the subject this rule gives: "Re:", "RE:", "AW:", "WG:" and "Fwd:"
+  were dropped, "Antwort:" of HCL Notes and longer words stayed; in three,
+  Outlook kept a short prefix. Forwards follow the same rule with `WG:` and
+  `Fwd:`. A revision keeps the subject the user changed in the mail program,
+  as before.
 - **A search that left emails unread no longer says "No match".** Where the
   mail server cannot judge every criterion itself (a word outside ASCII on
   Outlook 365, `has_attachments`), imap-mcp-rs reads the candidates itself,

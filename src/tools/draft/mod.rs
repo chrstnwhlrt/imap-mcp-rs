@@ -1347,13 +1347,13 @@ fn apply_threading_headers<'a>(
 
 /// The subject of a reply or forward as Outlook on the web builds it: its
 /// own `prefix` ("AW: ", "WG: " in German) in front of the
-/// [`normalized_subject`]. Of 103 replies and forwards the user wrote there
-/// to a subject with a prefix, 94 got the subject this gives: "Re: ...",
-/// "AW: ...", "WG: ..." and "Fwd: ..." lost the prefix, "Antwort: ..." of
-/// HCL Notes kept it. One more differs only by a blank, and in eight
-/// Outlook kept a short prefix. Keeping every subject that began with a
-/// known reply prefix, as before, sent replies to "Re:" and "Antwort:"
-/// without the "AW: " of the user's own (findings of 17 December 2026).
+/// [`normalized_subject`]. Of 175 replies and forwards the user wrote there
+/// in 2025 to a subject with a prefix, 172 got the subject this gives:
+/// "Re: ...", "AW: ...", "WG: ..." and "Fwd: ..." lost the prefix,
+/// "Antwort: ..." of HCL Notes and longer words kept it; in three, Outlook
+/// kept a short prefix. Keeping every subject that began with a known reply
+/// prefix, as before, sent replies to "Re:" and "Antwort:" without the
+/// "AW: " of the user's own (findings of 17 December 2026).
 fn outlook_subject(prefix: &str, subject: &str) -> String {
     format!("{prefix}{}", normalized_subject(subject))
 }
