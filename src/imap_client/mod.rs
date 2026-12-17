@@ -31,9 +31,8 @@ use crate::email::{self, EmailFull, EmailSummary};
 
 mod util;
 pub use util::{
-    FORWARD_PREFIXES, REPLY_PREFIXES, build_or_criteria, clean_imap_error,
-    host_supports_unicode_search, imap_astring, is_retryable_error, iso_to_imap_date, same_folder,
-    sanitize_log_str, starts_with_ignore_ascii_case,
+    build_or_criteria, clean_imap_error, host_supports_unicode_search, imap_astring,
+    is_retryable_error, iso_to_imap_date, same_folder, sanitize_log_str,
 };
 use util::{
     clean_message_id, is_connection_error, is_parse_failure, strip_email_prefixes,

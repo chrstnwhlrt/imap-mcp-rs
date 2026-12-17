@@ -165,6 +165,12 @@ pub struct AccountConfig {
     /// draft whose text part lacks it is distinguishable from a hand-written
     /// one.
     pub signature_text: Option<String>,
+    /// The signature is only a footer, such as company details, without a
+    /// closing greeting and name: the draft texts then ask the model to end
+    /// its message with them, instead of leaving them to the signature.
+    /// Without a signature it changes nothing.
+    #[serde(default)]
+    pub signature_is_footer: bool,
     /// Domain used in generated `Message-ID` headers (`<random@domain>`).
     /// Defaults to the domain of the sender address. Without an explicit
     /// Message-ID the MIME builder would invent one on `localhost` — marking
@@ -673,7 +679,8 @@ mod tests {
         // Every documented key still loads.
         let full = account(
             "email = \"u@h\"\ndisplay_name = \"U\"\nsignature_html = \"<p>s</p>\"\n\
-             signature_text = \"s\"\nmessage_id_domain = \"h\"\nlocale = \"de\"\nport = 993\n\
+             signature_text = \"s\"\nsignature_is_footer = true\n\
+             message_id_domain = \"h\"\nlocale = \"de\"\nport = 993\n\
              read_only = true\nallow_delete = false\nallow_move = false\n\
              allow_flag_change = false\naccept_invalid_certs = false\n\
              allow_unsafe_expunge = false\nallowed_folders = [\"INBOX\"]\n\

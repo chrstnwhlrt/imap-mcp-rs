@@ -313,18 +313,18 @@ pub fn same_folder(a: &str, b: &str) -> bool {
     a == b || (a.eq_ignore_ascii_case("INBOX") && b.eq_ignore_ascii_case("INBOX"))
 }
 
-/// Locale-aware reply prefixes, lowercase. Shared between subject-stripping
-/// (for thread search) and reply-subject detection (for draft composition)
-/// so the two can never drift apart.
-pub const REPLY_PREFIXES: &[&str] = &["re:", "aw:", "antw:", "antwort:"];
+/// Locale-aware reply prefixes, lowercase, that the thread search strips
+/// to compare subjects. A draft's subject follows Outlook on the web
+/// instead (see `outlook_subject` in the draft tools).
+const REPLY_PREFIXES: &[&str] = &["re:", "aw:", "antw:", "antwort:"];
 
-/// Locale-aware forward prefixes, lowercase. Same consolidation rationale
-/// as [`REPLY_PREFIXES`].
-pub const FORWARD_PREFIXES: &[&str] = &["fwd:", "fw:", "wg:", "weitergeleitet:"];
+/// Locale-aware forward prefixes, lowercase, for the same comparison as
+/// [`REPLY_PREFIXES`].
+const FORWARD_PREFIXES: &[&str] = &["fwd:", "fw:", "wg:", "weitergeleitet:"];
 
 /// Case-insensitive `starts_with` for ASCII prefixes without allocating.
 /// (`str::eq_ignore_ascii_case` exists but there's no `str::starts_with_ignore_ascii_case`.)
-pub fn starts_with_ignore_ascii_case(s: &str, prefix: &str) -> bool {
+fn starts_with_ignore_ascii_case(s: &str, prefix: &str) -> bool {
     s.len() >= prefix.len() && s.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
 }
 

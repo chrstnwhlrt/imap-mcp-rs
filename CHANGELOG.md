@@ -3,6 +3,73 @@
 Notable changes per release. Versions follow [semantic versioning](https://semver.org):
 the MCP tool surface and the config format are the public API.
 
+## 4.1.0
+
+Three findings of 17 December 2026 on an Outlook 365 account, fixed as
+Christian decided them: replies and forwards take their subject as Outlook
+on the web does, a search that left emails unread says so instead of "No
+match", and a signature that is only a footer gets texts that ask for the
+closing greeting and name. `initialize`, `server/discover` and `tools/list`
+are byte for byte those of 4.0.1 apart from the version, for the nine
+configs and three protocol versions; only a config with the new key gets
+other texts.
+The 201 tool calls recorded in the Gemma measurement of 11 December,
+replayed in the kit's world once after `initialize` under 2025-11-25 and
+once after `server/discover` under 2026-07-28, give the raw answers of
+4.0.1 apart from the Message-ID each new draft gets afresh and two that
+differ in the second at which a draft was saved. Its replies go to
+subjects without a prefix or with "AW:", which its German account answers
+with "AW:" before and after, and it has no folder past 500 emails and no
+account on Outlook 365.
+
+### Added
+
+- **`signature_is_footer`** for an account whose signature is only a footer,
+  such as company details, without a closing greeting and name. The draft
+  texts said of every signature that the server adds it and that the model
+  should leave greeting and name out, which is wrong for an account whose
+  signature is a company footer: a model following them writes drafts
+  without either. With the key, the `body` of `draft_reply`, `draft_email`
+  and `draft_forward` asks for them ("The server adds only a footer to
+  drafts from Office: end those with a closing greeting and name."), and
+  where every account that drafts has such a footer, the instructions say so
+  as well. Without the key nothing changes.
+
+### Fixed
+
+- **The subject of a reply or forward follows Outlook on the web.** A
+  subject that began with a known reply prefix (`Re:`, `AW:`, `Antw:`,
+  `Antwort:`) stayed as it was, so replies from a German account to a "Re:
+  ..." or an "Antwort: ..." of HCL Notes went out without the "AW: " that
+  the user's own replies from Outlook on the web carry. The account's prefix
+  now goes in front of the original subject after dropping one short prefix
+  at its start: one to three characters other than a blank or a digit, then
+  a colon, as Exchange splits off the prefix of an incoming subject
+  ([MS-OXCMAIL], "Normalizing the Subject"). Of 175 replies and forwards the
+  user wrote in Outlook on the web in 2025 to a subject with a prefix, 172
+  got the subject this rule gives: "Re:", "RE:", "AW:", "WG:" and "Fwd:"
+  were dropped, "Antwort:" of HCL Notes and longer words stayed; in three,
+  Outlook kept a short prefix. Forwards follow the same rule with `WG:` and
+  `Fwd:`. A revision keeps the subject the user changed in the mail program,
+  as before.
+- **A search that left emails unread no longer says "No match".** Where the
+  mail server cannot judge every criterion itself (a word outside ASCII on
+  Outlook 365, `has_attachments`), imap-mcp-rs reads the candidates itself,
+  at most 500 per folder. When none of those read matched, the answer said
+  "No match" next to a `matched` that counted the unread ones: two words,
+  one with an umlaut, over every folder of an Outlook 365 account read 500
+  of the 647 emails of a folder of notifications and answered `matched` 147,
+  `returned` 0 and "No match", while the 147 unread emails could hold the
+  match. The hint now names the folders, how many went unread there (the
+  first to arrive) and the way to them: the folder again with a narrower
+  date range. `matched`, `has_more` and the `newest` rows stay as they were,
+  and so does every other hint, word for word.
+- Tests: 446 unit tests (443 in the library, three in the binary), 26
+  GreenMail integration tests and 120 checks in the MCP end-to-end script.
+  Four of the five new end-to-end checks fail against 4.0.1 with the
+  findings above (three subjects and the search past 500 candidates), and
+  4.0.1 refuses the key of the fifth as unknown.
+
 ## 4.0.1
 
 Security updates of serde_json and url, and the crates released since

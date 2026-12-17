@@ -761,13 +761,8 @@ pub async fn draft_reply(server: &ImapMcpServer, req: DraftReplyRequest) -> Tool
         }
     };
 
-    let subject_raw = kept_reply_subject(old.as_ref(), &original).unwrap_or_else(|| {
-        if has_reply_prefix(&original.subject) {
-            original.subject.clone()
-        } else {
-            format!("{}{}", acct.locale.reply_prefix(), original.subject)
-        }
-    });
+    let subject_raw = kept_reply_subject(old.as_ref(), &original)
+        .unwrap_or_else(|| outlook_subject(acct.locale.reply_prefix(), &original.subject));
     let subject = sanitize_header_value(&subject_raw);
 
     // Attachments are read BEFORE the bodies: inline images have to be known
@@ -927,11 +922,7 @@ pub async fn draft_forward(server: &ImapMcpServer, req: DraftForwardRequest) -> 
     let (original, carried, carried_inline) =
         original_with_parts(&client_arc, &req.folder, req.uid, true).await?;
 
-    let subject_raw = if has_forward_prefix(&original.subject) {
-        original.subject.clone()
-    } else {
-        format!("{}{}", acct.locale.forward_prefix(), original.subject)
-    };
+    let subject_raw = outlook_subject(acct.locale.forward_prefix(), &original.subject);
     // `original.subject` can contain `\r\n` header-injection payloads.
     let subject = sanitize_header_value(&subject_raw);
 
@@ -1354,22 +1345,36 @@ fn apply_threading_headers<'a>(
     (builder, true)
 }
 
-/// Returns true if the subject already starts with a known reply prefix.
-/// Used to avoid stacking "Re: AW: ..." when replying. Shares the constant
-/// list with `strip_email_prefixes` so both sides can't drift.
-fn has_reply_prefix(subject: &str) -> bool {
-    let trimmed = subject.trim_start();
-    crate::imap_client::REPLY_PREFIXES
-        .iter()
-        .any(|p| crate::imap_client::starts_with_ignore_ascii_case(trimmed, p))
+/// The subject of a reply or forward as Outlook on the web builds it: its
+/// own `prefix` ("AW: ", "WG: " in German) in front of the
+/// [`normalized_subject`]. Of 175 replies and forwards the user wrote there
+/// in 2025 to a subject with a prefix, 172 got the subject this gives:
+/// "Re: ...", "AW: ...", "WG: ..." and "Fwd: ..." lost the prefix,
+/// "Antwort: ..." of HCL Notes and longer words kept it; in three, Outlook
+/// kept a short prefix. Keeping every subject that began with a known reply
+/// prefix, as before, sent replies to "Re:" and "Antwort:" without the
+/// "AW: " of the user's own (findings of 17 December 2026).
+fn outlook_subject(prefix: &str, subject: &str) -> String {
+    format!("{prefix}{}", normalized_subject(subject))
 }
 
-/// Returns true if the subject already starts with a known forward prefix.
-fn has_forward_prefix(subject: &str) -> bool {
-    let trimmed = subject.trim_start();
-    crate::imap_client::FORWARD_PREFIXES
-        .iter()
-        .any(|p| crate::imap_client::starts_with_ignore_ascii_case(trimmed, p))
+/// The subject without the one prefix Exchange splits off an incoming
+/// email's subject ([MS-OXCMAIL] "Normalizing the Subject"): one to three
+/// characters other than a colon, a blank or a digit at its start, then a
+/// colon and any number of blanks. "Re:", "AW:", "WG:" and "Fwd:" go,
+/// "Antwort:" and "2026:" stay, and of "Re: Re: x" one "Re: " goes. A
+/// subject that begins with a blank keeps everything, as there.
+fn normalized_subject(subject: &str) -> &str {
+    let Some((head, rest)) = subject.split_once(':') else {
+        return subject;
+    };
+    let prefix = (1..=3).contains(&head.chars().count())
+        && !head.chars().any(|c| c == ' ' || c.is_ascii_digit());
+    if prefix {
+        rest.trim_start_matches(' ')
+    } else {
+        subject
+    }
 }
 
 /// Strip CR/LF/NUL and other control chars from a value that will be written
@@ -2349,33 +2354,60 @@ mod tests {
         assert!(inline.is_empty(), "{} inline parts", inline.len());
     }
 
+    /// Replies and forwards in German take the forms of the user's own from
+    /// Outlook on the web, which the drafts of 17 December lacked.
     #[test]
-    fn has_reply_prefix_recognises_de_and_en() {
-        assert!(has_reply_prefix("Re: hi"));
-        assert!(has_reply_prefix("RE: hi"));
-        assert!(has_reply_prefix("re: hi"));
-        assert!(has_reply_prefix("AW: hi"));
-        assert!(has_reply_prefix("aw: hi"));
-        assert!(has_reply_prefix("Antw: hi"));
-        assert!(has_reply_prefix("Antwort: hi"));
-        assert!(has_reply_prefix("  Re: trimmed leading"));
+    fn reply_and_forward_subjects_follow_outlook_on_the_web() {
+        let reply = |s: &str| outlook_subject(Locale::De.reply_prefix(), s);
+        let forward = |s: &str| outlook_subject(Locale::De.forward_prefix(), s);
+        assert_eq!(reply("Re: Projektplan"), "AW: Projektplan");
+        assert_eq!(
+            reply("Antwort: AW: Datenexport"),
+            "AW: Antwort: AW: Datenexport"
+        );
+        assert_eq!(reply("AW: Termin"), "AW: Termin");
+        assert_eq!(reply("Termin"), "AW: Termin");
+        // A blank in front: Outlook kept it, after its own prefix.
+        assert_eq!(reply(" Rundschreiben"), "AW:  Rundschreiben");
+        assert_eq!(
+            forward("WG: Re: Antwort: Zertifikat"),
+            "WG: Re: Antwort: Zertifikat"
+        );
+        assert_eq!(forward("Fwd: Rechnung"), "WG: Rechnung");
+        assert_eq!(
+            outlook_subject(Locale::En.reply_prefix(), "AW: Termin"),
+            "Re: Termin"
+        );
+        assert_eq!(
+            outlook_subject(Locale::En.forward_prefix(), "Rechnung"),
+            "Fwd: Rechnung"
+        );
     }
 
     #[test]
-    fn has_reply_prefix_rejects_unrelated() {
-        assert!(!has_reply_prefix("Hello"));
-        assert!(!has_reply_prefix("Reply"));
-        assert!(!has_reply_prefix(""));
-        assert!(!has_reply_prefix("Read this"));
-    }
-
-    #[test]
-    fn has_forward_prefix_recognises_de_and_en() {
-        assert!(has_forward_prefix("Fwd: hi"));
-        assert!(has_forward_prefix("FWD: hi"));
-        assert!(has_forward_prefix("fwd: hi"));
-        assert!(has_forward_prefix("WG: hi"));
-        assert!(has_forward_prefix("wg: hi"));
+    fn normalized_subject_drops_one_short_prefix_as_exchange_does() {
+        for (subject, normalized) in [
+            ("Re: hi", "hi"),
+            ("RE:hi", "hi"),
+            ("aw:   hi", "hi"),
+            ("WG: hi", "hi"),
+            ("Fwd: hi", "hi"),
+            ("FYI: hi", "hi"),
+            ("Re: Re: hi", "Re: hi"),
+            ("Re:", ""),
+            ("Antwort: hi", "Antwort: hi"),
+            ("Antw: hi", "Antw: hi"),
+            ("2026: hi", "2026: hi"),
+            ("Q3: hi", "Q3: hi"),
+            ("A B: hi", "A B: hi"),
+            (": hi", ": hi"),
+            ("  Re: hi", "  Re: hi"),
+            ("Hello", "Hello"),
+            ("Termin 10:30", "Termin 10:30"),
+            ("", ""),
+        ] {
+            assert_eq!(normalized_subject(subject), normalized, "{subject:?}");
+        }
     }
 
     #[test]

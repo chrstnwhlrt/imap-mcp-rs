@@ -40,6 +40,7 @@ username = "user@gmail.com"
 # locale = "en"                      # "en" or "de" — controls draft labels, date format, font, prefixes
 # signature_html = '<div style="color:#888;margin-top:12px;">Best regards,<br>John Doe</div>'
 # signature_text = "Best regards,\nJohn Doe"  # text/plain signature (default: derived from signature_html)
+# signature_is_footer = true                  # the signature holds no greeting or name: the model writes them
 # message_id_domain = "example.com"  # Message-ID domain (default: domain of the sender address)
 # read_only = false                  # true = only read tools, no write/draft
 # allow_delete = true                # false = delete_email blocked

@@ -51,6 +51,9 @@ pub struct Abilities {
     pub several_accounts: bool,
     /// Every account that can draft signs its drafts.
     pub signed: bool,
+    /// Every account that can draft ends its drafts in a footer without a
+    /// closing (`signature_is_footer`).
+    pub footed: bool,
 }
 
 impl Abilities {
@@ -65,6 +68,7 @@ impl Abilities {
             delete: writable.iter().any(|a| a.allow_delete),
             several_accounts: config.accounts.len() > 1,
             signed: draft && writable.iter().all(|a| signs_drafts(a)),
+            footed: draft && writable.iter().all(|a| foots_drafts(a)),
         }
     }
 
@@ -80,9 +84,21 @@ impl Abilities {
     }
 }
 
-/// Whether the drafts of `account` end in a signature: `signature_html`, or
-/// `signature_text`, which the draft renderer otherwise derives from it.
+/// Whether the drafts of `account` end in a signature with the closing
+/// greeting and name: `signature_html`, or `signature_text`, which the
+/// draft renderer otherwise derives from it, and not marked as a footer.
 fn signs_drafts(account: &AccountConfig) -> bool {
+    has_signature(account) && !account.signature_is_footer
+}
+
+/// Whether the drafts of `account` end in a footer without a closing
+/// (`signature_is_footer`), below the greeting and name the model writes.
+fn foots_drafts(account: &AccountConfig) -> bool {
+    has_signature(account) && account.signature_is_footer
+}
+
+/// Whether drafts of `account` get anything appended at all.
+fn has_signature(account: &AccountConfig) -> bool {
     let set = |s: &Option<String>| s.as_deref().is_some_and(|s| !s.trim().is_empty());
     set(&account.signature_html) || set(&account.signature_text)
 }
@@ -122,6 +138,12 @@ const DRAFT_BODIES: &[&str] = &["draft_reply", "draft_email", "draft_forward"];
 /// signature ended up below its own "Viele Grüße, Ulrike".
 const SIGNED: &str = ", without a closing greeting or name: the server adds the user's signature";
 
+/// The other way round for a signature that is only a footer: a model told
+/// to leave greeting and name to a signature of company details writes
+/// emails without either (findings of 17 December 2026).
+const FOOTED: &str =
+    ", ending with a closing greeting and name: the server adds only a footer below";
+
 /// Fit the served tools to `config`: leave out what no account may use,
 /// point only at tools that are served, hide or require `account`, complete
 /// the draft bodies, and strip what changes nothing for the caller.
@@ -131,6 +153,12 @@ pub fn apply<S>(router: &mut ToolRouter<S>, config: &ServerConfig) {
         .accounts
         .iter()
         .filter(|a| !a.read_only && signs_drafts(a))
+        .map(|a| a.name.as_str())
+        .collect();
+    let footers: Vec<&str> = config
+        .accounts
+        .iter()
+        .filter(|a| !a.read_only && foots_drafts(a))
         .map(|a| a.name.as_str())
         .collect();
     router.map.retain(|name, _| abilities.serves(name));
@@ -155,9 +183,16 @@ pub fn apply<S>(router: &mut ToolRouter<S>, config: &ServerConfig) {
         }
         if DRAFT_BODIES.contains(&name) {
             if abilities.signed {
-                sign_body(&mut schema);
-            } else if !signers.is_empty() {
-                name_signers(&mut schema, &signers);
+                complete_body(&mut schema, SIGNED);
+            } else if abilities.footed {
+                complete_body(&mut schema, FOOTED);
+            } else {
+                if !signers.is_empty() {
+                    name_signers(&mut schema, &signers);
+                }
+                if !footers.is_empty() {
+                    name_footers(&mut schema, &footers);
+                }
             }
         }
         route.attr.input_schema = Arc::new(schema);
@@ -195,13 +230,14 @@ fn remove_properties(schema: &mut JsonObject, hidden: &[&str]) {
     }
 }
 
-/// The `body` description with the signature clause before its full stop.
-fn sign_body(schema: &mut JsonObject) {
+/// The `body` description with `clause` ([`SIGNED`], [`FOOTED`]) before its
+/// full stop.
+fn complete_body(schema: &mut JsonObject, clause: &str) {
     if let Some(Value::Object(body)) = schema.get_mut("properties").and_then(|p| p.get_mut("body"))
         && let Some(Value::String(text)) = body.get_mut("description")
     {
         let base = text.strip_suffix('.').unwrap_or(text);
-        *text = format!("{base}{SIGNED}.");
+        *text = format!("{base}{clause}.");
     }
 }
 
@@ -216,6 +252,20 @@ fn name_signers(schema: &mut JsonObject, signers: &[&str]) {
             "{text} The server adds the user's signature to drafts from {}: write those without \
              a closing greeting or name.",
             either(signers, "and")
+        );
+    }
+}
+
+/// Where only some accounts end their drafts in a footer: the `body`
+/// description names them, as [`name_signers`] does the others.
+fn name_footers(schema: &mut JsonObject, footers: &[&str]) {
+    if let Some(Value::Object(body)) = schema.get_mut("properties").and_then(|p| p.get_mut("body"))
+        && let Some(Value::String(text)) = body.get_mut("description")
+    {
+        *text = format!(
+            "{text} The server adds only a footer to drafts from {}: end those with a closing \
+             greeting and name.",
+            either(footers, "and")
         );
     }
 }
@@ -311,6 +361,12 @@ pub fn instructions(config: &ServerConfig) -> String {
         sentences.push(
             "The server adds the user's signature to every draft: write only the message, \
              without a closing greeting or name."
+                .into(),
+        );
+    } else if a.footed {
+        sentences.push(
+            "The server adds only a footer below every draft: end the message with a closing \
+             greeting and name."
                 .into(),
         );
     }
@@ -422,6 +478,9 @@ mod tests {
 
     const SIGNATURE: &str = "signature_html = \"<p>Viele Grüße</p>\"";
 
+    /// A signature of company details only, as on the user's Office account.
+    const FOOTER: &str = "signature_html = \"<p>Muster GmbH</p>\"\nsignature_is_footer = true";
+
     fn served(config: &ServerConfig) -> Vec<rmcp::model::Tool> {
         let mut router = ImapMcpServer::tool_router();
         apply(&mut router, config);
@@ -441,18 +500,23 @@ mod tests {
         names
     }
 
-    /// Every combination of permissions over one account, with and without
-    /// a signature, and a few with several accounts.
+    /// Every combination of permissions over one account, without a
+    /// signature, with one and with a footer, and a few with several
+    /// accounts.
     fn every_config() -> Vec<ServerConfig> {
         let mut configs = Vec::new();
-        for bits in 0..32u8 {
+        for bits in 0..48u8 {
             let lines = format!(
                 "read_only = {}\nallow_flag_change = {}\nallow_move = {}\nallow_delete = {}\n{}",
                 bits & 1 != 0,
                 bits & 2 != 0,
                 bits & 4 != 0,
                 bits & 8 != 0,
-                if bits & 16 != 0 { SIGNATURE } else { "" }
+                match bits >> 4 {
+                    1 => SIGNATURE,
+                    2 => FOOTER,
+                    _ => "",
+                }
             );
             configs.push(config(&[account("Privat", &lines)]));
             configs.push(config(&[
@@ -598,6 +662,7 @@ mod tests {
             assert!(text.contains("untrusted"), "{text}");
             let a = Abilities::of(&config);
             assert_eq!(text.contains("signature"), a.signed, "{text}");
+            assert_eq!(text.contains("footer"), a.footed, "{text}");
             assert_eq!(text.contains("saved as a draft"), a.draft, "{text}");
             assert_eq!(text.contains("pass its account,"), a.several_accounts);
         }
@@ -779,6 +844,90 @@ mod tests {
                 !body(&read_only_signer, name).contains("signature"),
                 "{name}"
             );
+        }
+    }
+
+    /// A signature that is only a footer (`signature_is_footer`) asks for
+    /// the closing greeting and name instead of leaving them out, as the
+    /// texts of 17 December asked of the Office drafts. Configurations
+    /// without the key keep their texts, which the tests above pin.
+    #[test]
+    fn a_footer_asks_for_greeting_and_name_in_the_draft_body() {
+        let body = |tools: &[rmcp::model::Tool], name: &str| {
+            tool(tools, name).input_schema["properties"]["body"]["description"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+        let footed = config(&[account("Office", FOOTER)]);
+        assert!(
+            instructions(&footed).contains(
+                "The server adds only a footer below every draft: end the message with a \
+                 closing greeting and name."
+            ),
+            "{}",
+            instructions(&footed)
+        );
+        // As the user's config: Gmail without a signature, Office a footer.
+        let user = config(&[account("Gmail", ""), account("Office", FOOTER)]);
+        let text = instructions(&user);
+        assert!(
+            !text.contains("footer") && !text.contains("signature"),
+            "{text}"
+        );
+        // A signature on one account, a footer on the other.
+        let both = served(&config(&[
+            account("Gmail", SIGNATURE),
+            account("Office", FOOTER),
+        ]));
+        let footed = served(&footed);
+        let user = served(&user);
+        for name in DRAFT_BODIES {
+            assert!(
+                body(&footed, name).ends_with(
+                    "ending with a closing greeting and name: the server adds only a footer \
+                     below."
+                ),
+                "{name}: {}",
+                body(&footed, name)
+            );
+            assert!(
+                body(&user, name).ends_with(
+                    "The server adds only a footer to drafts from Office: end those with a \
+                     closing greeting and name."
+                ),
+                "{name}: {}",
+                body(&user, name)
+            );
+            assert!(!body(&user, name).contains("signature"), "{name}");
+            assert!(
+                body(&both, name).ends_with(
+                    "The server adds the user's signature to drafts from Gmail: write those \
+                     without a closing greeting or name. The server adds only a footer to \
+                     drafts from Office: end those with a closing greeting and name."
+                ),
+                "{name}: {}",
+                body(&both, name)
+            );
+        }
+        // The key without a signature, and a footer on a read-only account,
+        // change nothing.
+        for unchanged in [
+            config(&[account("Privat", "signature_is_footer = true")]),
+            config(&[
+                account("Privat", ""),
+                account("Arbeit", &format!("read_only = true\n{FOOTER}")),
+            ]),
+        ] {
+            let plain = config(&[account("Privat", "")]);
+            for name in DRAFT_BODIES {
+                assert_eq!(
+                    body(&served(&unchanged), name),
+                    body(&served(&plain), name),
+                    "{name}"
+                );
+            }
+            assert!(!instructions(&unchanged).contains("footer"));
         }
     }
 

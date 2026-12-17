@@ -36,6 +36,7 @@ fn greenmail_config() -> AccountConfig {
         display_name: None,
         signature_html: None,
         signature_text: None,
+        signature_is_footer: false,
         message_id_domain: None,
         locale: None,
         read_only: false,
