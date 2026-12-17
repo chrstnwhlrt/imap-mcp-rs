@@ -10,8 +10,9 @@ Christian decided them: replies and forwards take their subject as Outlook
 on the web does, a search that left emails unread says so instead of "No
 match", and a signature that is only a footer gets texts that ask for the
 closing greeting and name. `initialize`, `server/discover` and `tools/list`
-are byte for byte those of 4.0.1 for the nine configs and three protocol
-versions; only a config with the new key gets other texts.
+are byte for byte those of 4.0.1 apart from the version, for the nine
+configs and three protocol versions; only a config with the new key gets
+other texts.
 The 201 tool calls recorded in the Gemma measurement of 11 December,
 replayed in the kit's world once after `initialize` under 2025-11-25 and
 once after `server/discover` under 2026-07-28, give the raw answers of
@@ -47,21 +48,21 @@ account on Outlook 365, so none of its calls reaches the changes.
   forwards the user wrote in Outlook on the web to a subject with a prefix,
   94 got the subject this rule gives: "Re:", "RE:", "AW:", "WG:" and
   "Fwd:" were dropped, "Antwort:" of HCL Notes stayed. In eight Outlook
-  kept a short prefix, and one subject was edited by hand. Forwards follow the same
-  rule with `WG:` and `Fwd:`. A revision keeps the subject the user changed
-  in the mail program, as before.
-- **A search that left emails unread no longer says "No match".** Where
-  the mail server cannot judge every criterion itself (a word outside
-  ASCII on Outlook 365, `has_attachments`), the server reads the candidates
-  itself, at most 500 per folder. When none of those read matched, the
-  answer said "No match" next to a `matched` that counted the unread ones:
-  two words, one with an umlaut, over every folder of an Outlook 365
-  account read 500 of the 647 emails of a folder of notifications and
-  answered `matched` 147, `returned` 0 and "No match", while the 147 unread
-  emails could hold the match. The hint now names the folders, how many
-  went unread there (the first to arrive) and the way to them: the folder
-  again with a narrower date range. `matched`, `has_more` and the `newest`
-  rows stay as they were, and so does every other hint, word for word.
+  kept a short prefix, and one subject was edited by hand. Forwards follow
+  the same rule with `WG:` and `Fwd:`. A revision keeps the subject the
+  user changed in the mail program, as before.
+- **A search that left emails unread no longer says "No match".** Where the
+  mail server cannot judge every criterion itself (a word outside ASCII on
+  Outlook 365, `has_attachments`), imap-mcp-rs reads the candidates itself,
+  at most 500 per folder. When none of those read matched, the answer said
+  "No match" next to a `matched` that counted the unread ones: two words,
+  one with an umlaut, over every folder of an Outlook 365 account read 500
+  of the 647 emails of a folder of notifications and answered `matched` 147,
+  `returned` 0 and "No match", while the 147 unread emails could hold the
+  match. The hint now names the folders, how many went unread there (the
+  first to arrive) and the way to them: the folder again with a narrower
+  date range. `matched`, `has_more` and the `newest` rows stay as they were,
+  and so does every other hint, word for word.
 - Tests: 446 unit tests (443 in the library, three in the binary), 26
   GreenMail integration tests and 120 checks in the MCP end-to-end script.
   Four of the five new end-to-end checks fail against 4.0.1 with the
