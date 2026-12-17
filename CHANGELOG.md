@@ -17,9 +17,10 @@ The 201 tool calls recorded in the Gemma measurement of 11 December,
 replayed in the kit's world once after `initialize` under 2025-11-25 and
 once after `server/discover` under 2026-07-28, give the raw answers of
 4.0.1 apart from the Message-ID each new draft gets afresh and two that
-differ in the second at which a draft was saved. That world has no email
-whose subject begins with a prefix, no folder past 500 emails and no
-account on Outlook 365, so none of its calls reaches the changes.
+differ in the second at which a draft was saved. Its replies go to
+subjects without a prefix or with "AW:", which its German account answers
+with "AW:" before and after, and it has no folder past 500 emails and no
+account on Outlook 365.
 
 ### Added
 
