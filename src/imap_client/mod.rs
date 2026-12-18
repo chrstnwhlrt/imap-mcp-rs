@@ -2817,6 +2817,7 @@ impl ImapClient {
 // ========== Well-known folder names ==========
 
 const SENT_FOLDER_NAMES: &[&str] = &[
+    "INBOX/sent",
     "Sent",
     "Sent Items",
     "Sent Mail",
@@ -2829,6 +2830,7 @@ const SENT_FOLDER_NAMES: &[&str] = &[
 ];
 
 const TRASH_FOLDER_NAMES: &[&str] = &[
+    "INBOX/trash",
     "Trash",
     "[Gmail]/Trash",
     "[Google Mail]/Trash",
@@ -2841,6 +2843,7 @@ const TRASH_FOLDER_NAMES: &[&str] = &[
 ];
 
 const DRAFTS_FOLDER_NAMES: &[&str] = &[
+    "INBOX/draft",
     "Drafts",
     "[Gmail]/Drafts",
     "[Google Mail]/Drafts",
